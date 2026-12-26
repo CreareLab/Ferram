@@ -42,11 +42,15 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          components: clippy
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           key: ci-${{ matrix.target }}
+
+      - name: Lint with Clippy
+        run: cargo clippy --all-targets --target ${{ matrix.target }} -- -D warnings
 
       - name: Run unit tests
         run: cargo test --target ${{ matrix.target }}

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -11,16 +11,18 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
 };
 
+use crate::config::{is_process_excluded, normalize_process_name};
 use crate::i18n;
 use crate::memory::stats::MemoryStats;
 use crate::memory::winapi::{
-    enable_all_memory_privileges, nt_status_description, nt_success, MemoryCombineInformationEx,
-    NtSetSystemInformation, SystemFileCacheInformation, SystemMemoryListCommand,
+    nt_status_description, nt_success, MemoryCombineInformationEx, NtSetSystemInformation,
+    ScopedPrivileges, SystemFileCacheInformation, SystemMemoryListCommand,
     SYSTEM_COMBINE_PHYSICAL_MEMORY_INFORMATION, SYSTEM_FILE_CACHE_INFORMATION,
     SYSTEM_MEMORY_LIST_INFORMATION, SYSTEM_REGISTRY_RECONCILIATION_INFORMATION,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CleanOptions {
     pub working_sets: bool,
     pub system_file_cache: bool,
@@ -42,7 +44,7 @@ impl Default for CleanOptions {
             standby_list_low_priority: false,
             combine_memory_lists: true,
             registry_cache: true,
-            kernel_working_set_purge: true,
+            kernel_working_set_purge: false,
         }
     }
 }
@@ -55,7 +57,7 @@ impl CleanOptions {
             modified_page_list: false,
             standby_list: false,
             standby_list_low_priority: true,
-            combine_memory_lists: true,
+            combine_memory_lists: false,
             registry_cache: false,
             kernel_working_set_purge: false,
         }
@@ -104,7 +106,7 @@ pub fn run_clean(
     trigger: &str,
 ) -> Result<CleanReport, String> {
     let start = std::time::Instant::now();
-    let privs = enable_all_memory_privileges();
+    let (_priv_guard, privs) = ScopedPrivileges::acquire();
     let before = MemoryStats::collect()?;
 
     let mut steps = Vec::new();
@@ -134,20 +136,20 @@ pub fn run_clean(
             success: trimmed > 0,
             detail,
         });
+    }
 
-        if options.kernel_working_set_purge {
-            match run_memory_list_command(SystemMemoryListCommand::MemoryEmptyWorkingSets) {
-                Ok(()) => steps.push(CleanStepResult {
-                    name: s.tgt_kernel_ws.to_string(),
-                    success: true,
-                    detail: s.step_kernel_ws_ok.to_string(),
-                }),
-                Err(msg) => steps.push(CleanStepResult {
-                    name: s.tgt_kernel_ws.to_string(),
-                    success: false,
-                    detail: msg,
-                }),
-            }
+    if options.kernel_working_set_purge {
+        match run_memory_list_command(SystemMemoryListCommand::MemoryEmptyWorkingSets) {
+            Ok(()) => steps.push(CleanStepResult {
+                name: s.tgt_kernel_ws.to_string(),
+                success: true,
+                detail: s.step_kernel_ws_ok.to_string(),
+            }),
+            Err(msg) => steps.push(CleanStepResult {
+                name: s.tgt_kernel_ws.to_string(),
+                success: false,
+                detail: msg,
+            }),
         }
     }
 
@@ -244,7 +246,7 @@ pub fn run_clean(
     }
 
     std::thread::sleep(std::time::Duration::from_millis(80));
-    let after = MemoryStats::collect()?;
+    let after = MemoryStats::collect().unwrap_or_else(|_| before.clone());
 
     let physical_freed_bytes = before.physical_used as i64 - after.physical_used as i64;
     let standby_freed_bytes = match (before.standby_list_bytes, after.standby_list_bytes) {
@@ -305,7 +307,12 @@ fn flush_system_file_cache() -> Result<(), String> {
     if fallback_ok != 0 {
         Ok(())
     } else {
-        Err(nt_status_description(status))
+        let win32_err = unsafe { GetLastError() };
+        Err(format!(
+            "{} (Win32 {})",
+            nt_status_description(status),
+            win32_err
+        ))
     }
 }
 
@@ -345,7 +352,7 @@ pub fn trim_process_by_pid(pid: u32) -> Result<(), String> {
     if pid == 0 || pid == 4 {
         return Err(s.err_trim_core.to_string());
     }
-    let _ = enable_all_memory_privileges();
+    let (_priv_guard, _) = ScopedPrivileges::acquire();
     unsafe {
         let handle: HANDLE = OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
@@ -369,8 +376,12 @@ pub fn trim_process_by_pid(pid: u32) -> Result<(), String> {
 }
 
 pub fn trim_processes_by_name(process_name: &str) -> (usize, usize) {
-    let _ = enable_all_memory_privileges();
-    let target = process_name.to_lowercase();
+    let (_priv_guard, _) = ScopedPrivileges::acquire();
+    let target = normalize_process_name(process_name).to_lowercase();
+    let raw_target = process_name.trim().to_lowercase();
+    if target.is_empty() {
+        return (0, 0);
+    }
     let mut trimmed = 0usize;
     let mut failed = 0usize;
 
@@ -385,8 +396,8 @@ pub fn trim_processes_by_name(process_name: &str) -> (usize, usize) {
 
         if Process32FirstW(snapshot, &mut entry) != 0 {
             loop {
-                let name = utf16_cstr_to_string(&entry.szExeFile);
-                if name.to_lowercase() == target {
+                let name_lower = utf16_cstr_to_string(&entry.szExeFile).to_lowercase();
+                if name_lower == target || name_lower == raw_target {
                     let pid = entry.th32ProcessID;
                     if pid > 4 {
                         let handle = OpenProcess(
@@ -439,10 +450,9 @@ fn trim_all_processes(excluded_lower: &HashSet<String>) -> (usize, usize, usize)
             loop {
                 let pid = entry.th32ProcessID;
                 let name = utf16_cstr_to_string(&entry.szExeFile);
-                let name_lower = name.to_lowercase();
 
                 if pid == 0 || pid == 4 || pid == current_pid {
-                } else if excluded_lower.contains(&name_lower) {
+                } else if is_process_excluded(&name, excluded_lower) {
                     skipped_excluded += 1;
                 } else {
                     let handle = OpenProcess(

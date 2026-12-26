@@ -2,15 +2,17 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::autostart;
-use crate::config::{append_history, AppConfig, CleanHistoryEntry};
+use crate::autostart::{self, AutoStartMode};
+use crate::config::{
+    append_history, take_config_corrupt_warning, AppConfig, CleanHistoryEntry, COOLDOWN_MIN_SECS,
+};
 use crate::i18n::{self, Language};
 use crate::memory::cleaner::{
     run_clean, trim_process_by_pid, trim_processes_by_name, CleanOptions,
 };
 use crate::memory::processes::{group_processes, list_processes};
 use crate::memory::stats::MemoryStats;
-use crate::memory::winapi::{enable_all_memory_privileges, is_elevated, relaunch_as_admin};
+use crate::memory::winapi::{is_elevated, relaunch_as_admin};
 use crate::memory::{format_bytes, format_bytes_signed};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -68,6 +70,8 @@ pub enum Commands {
         preset: Option<Preset>,
         #[arg(long)]
         working_sets: bool,
+        #[arg(long)]
+        kernel_ws: bool,
         #[arg(long)]
         standby: bool,
         #[arg(long)]
@@ -141,18 +145,21 @@ pub enum AutostartAction {
 }
 
 pub fn execute_command(cmd: Commands, lang_override: Option<CliLang>) -> i32 {
-    let _ = enable_all_memory_privileges();
     let mut config = AppConfig::load();
     if let Some(l) = lang_override {
         i18n::set_active_language(l.into());
     }
     let s = i18n::current();
+    if take_config_corrupt_warning() {
+        eprintln!("{}: {}", s.err_prefix, s.msg_config_corrupt);
+    }
 
     match cmd {
         Commands::Status { json } => cmd_status(json),
         Commands::Clean {
             preset,
             working_sets,
+            kernel_ws,
             standby,
             standby_low,
             modified,
@@ -161,8 +168,14 @@ pub fn execute_command(cmd: Commands, lang_override: Option<CliLang>) -> i32 {
             registry,
             json,
         } => {
-            let explicit_flags =
-                working_sets || standby || standby_low || modified || cache || combine || registry;
+            let explicit_flags = working_sets
+                || kernel_ws
+                || standby
+                || standby_low
+                || modified
+                || cache
+                || combine
+                || registry;
             let opts = if explicit_flags {
                 CleanOptions {
                     working_sets,
@@ -172,7 +185,7 @@ pub fn execute_command(cmd: Commands, lang_override: Option<CliLang>) -> i32 {
                     standby_list_low_priority: standby_low,
                     combine_memory_lists: combine,
                     registry_cache: registry,
-                    kernel_working_set_purge: working_sets,
+                    kernel_working_set_purge: kernel_ws,
                 }
             } else if let Some(p) = preset {
                 match p {
@@ -239,6 +252,12 @@ pub fn execute_command(cmd: Commands, lang_override: Option<CliLang>) -> i32 {
             AutostartAction::Enable => match autostart::enable() {
                 Ok(mode) => {
                     println!("{}: {}", s.msg_autostart_on, mode.label());
+                    if is_elevated()
+                        && mode == AutoStartMode::RegistryCurrentUser
+                        && !autostart::is_current_exe_in_protected_dir()
+                    {
+                        println!("  {}", s.msg_autostart_portable_note);
+                    }
                     0
                 }
                 Err(e) => {
@@ -262,7 +281,18 @@ pub fn execute_command(cmd: Commands, lang_override: Option<CliLang>) -> i32 {
                 println!("{}", s.cli_elevate_already);
                 return 0;
             }
-            match relaunch_as_admin(&[]) {
+            let mut extra = Vec::new();
+            if let Some(l) = lang_override {
+                let code = match l {
+                    CliLang::Vi => "vi",
+                    CliLang::En => "en",
+                    CliLang::Zh => "zh",
+                    CliLang::Ru => "ru",
+                };
+                extra.push("--lang".to_string());
+                extra.push(code.to_string());
+            }
+            match relaunch_as_admin(&extra) {
                 Ok(()) => {
                     println!("{}", s.cli_elevate_sent);
                     0
@@ -534,9 +564,9 @@ fn cmd_watch(
         Preset::Deep => CleanOptions::deep(),
     };
     let threshold = threshold.clamp(30, 98);
-    let cooldown_dur = Duration::from_secs(cooldown.max(10));
+    let base_cooldown_secs = cooldown.max(COOLDOWN_MIN_SECS);
     let interval_dur = if interval_mins > 0 {
-        Some(Duration::from_secs(interval_mins * 60))
+        Some(Duration::from_secs(interval_mins.saturating_mul(60)))
     } else {
         None
     };
@@ -550,18 +580,34 @@ fn cmd_watch(
         interval_mins,
         s.unit_min,
         s.lbl_cooldown,
-        cooldown,
+        base_cooldown_secs,
         s.unit_sec
     );
 
-    let mut last_clean = Instant::now() - cooldown_dur;
+    let mut last_clean: Option<Instant> = None;
     let mut last_interval = Instant::now();
+    let mut threshold_rearmed = true;
+    let mut backoff_level = 0u32;
+    let rearm_line = threshold as f32 - 3.0;
 
     loop {
         if let Ok(stats) = MemoryStats::collect() {
+            if stats.physical_percent <= rearm_line {
+                threshold_rearmed = true;
+                backoff_level = 0;
+            }
+
             let now = Instant::now();
-            let trigger_threshold = stats.physical_percent >= threshold as f32
-                && now.duration_since(last_clean) >= cooldown_dur;
+            let effective_cooldown = if threshold_rearmed {
+                Duration::from_secs(base_cooldown_secs)
+            } else {
+                let mult = 1u64 << backoff_level.min(5);
+                Duration::from_secs(base_cooldown_secs.max(60).saturating_mul(mult).min(3600))
+            };
+            let cooldown_ready = last_clean
+                .map(|t| now.duration_since(t) >= effective_cooldown)
+                .unwrap_or(true);
+            let trigger_threshold = stats.physical_percent >= threshold as f32 && cooldown_ready;
             let trigger_interval = interval_dur
                 .map(|d| now.duration_since(last_interval) >= d)
                 .unwrap_or(false);
@@ -573,6 +619,15 @@ fn cmd_watch(
                     format!("CLI {} ({} {})", s.auto_badge, interval_mins, s.unit_min)
                 };
                 if let Ok(report) = run_clean(&opts, exclusions, &reason) {
+                    if trigger_threshold {
+                        if report.after.physical_percent <= rearm_line {
+                            threshold_rearmed = true;
+                            backoff_level = 0;
+                        } else {
+                            threshold_rearmed = false;
+                            backoff_level = (backoff_level + 1).min(5);
+                        }
+                    }
                     let _ = append_history(CleanHistoryEntry::from(&report));
                     println!(
                         "[{}] {} -> {:.1}% => {:.1}% ({}: {})",
@@ -583,11 +638,13 @@ fn cmd_watch(
                         s.msg_reclaimed,
                         format_bytes_signed(report.physical_freed_bytes)
                     );
+                } else if trigger_threshold {
+                    threshold_rearmed = false;
+                    backoff_level = (backoff_level + 1).min(5);
                 }
-                last_clean = Instant::now();
-                if trigger_interval {
-                    last_interval = Instant::now();
-                }
+                let finished = Instant::now();
+                last_clean = Some(finished);
+                last_interval = finished;
             }
         }
         std::thread::sleep(Duration::from_secs(2));

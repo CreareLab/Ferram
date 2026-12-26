@@ -377,7 +377,7 @@ impl RenderEngine {
         unsafe {
             let target = self
                 .gdi_interop
-                .CreateBitmapRenderTarget(WHDC(screen_dc as *mut c_void), width as u32, height as u32)
+                .CreateBitmapRenderTarget(WHDC(screen_dc), width as u32, height as u32)
                 .ok()?;
             let _ = target.SetPixelsPerDip(1.0);
             Some(target)
@@ -393,7 +393,7 @@ impl Drop for RenderEngine {
     }
 }
 
-pub fn apply_dwm_styling(hwnd: HWND, dark: bool, caption_color: Color) {
+pub(crate) fn apply_dwm_styling(hwnd: HWND, dark: bool, caption_color: Color) {
     unsafe {
         let dark_val: i32 = if dark { 1 } else { 0 };
         let _ = DwmSetWindowAttribute(
@@ -538,6 +538,7 @@ fn make_format(
     weight: DWRITE_FONT_WEIGHT,
 ) -> IDWriteTextFormat {
     let fam_w = HSTRING::from(family);
+    let fallback_w = HSTRING::from("Segoe UI");
     let loc_w = HSTRING::from("");
     unsafe {
         let fmt = dwrite
@@ -550,7 +551,18 @@ fn make_format(
                 size_px,
                 PCWSTR(loc_w.as_ptr()),
             )
-            .expect("DirectWrite CreateTextFormat failed");
+            .or_else(|_| {
+                dwrite.CreateTextFormat(
+                    PCWSTR(fallback_w.as_ptr()),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size_px,
+                    PCWSTR(loc_w.as_ptr()),
+                )
+            })
+            .expect("DirectWrite CreateTextFormat failed for fallback font");
         let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         let trim = DWRITE_TRIMMING {
@@ -951,15 +963,16 @@ impl Drop for Canvas<'_> {
     }
 }
 
-pub unsafe fn path_start(path: *mut GpPath) {
+pub(crate) unsafe fn path_start(path: *mut GpPath) {
     GdipStartPathFigure(path);
 }
 
-pub unsafe fn path_line(path: *mut GpPath, x1: f32, y1: f32, x2: f32, y2: f32) {
+pub(crate) unsafe fn path_line(path: *mut GpPath, x1: f32, y1: f32, x2: f32, y2: f32) {
     GdipAddPathLine(path, x1, y1, x2, y2);
 }
 
-pub unsafe fn path_bezier(
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn path_bezier(
     path: *mut GpPath,
     x1: f32,
     y1: f32,
@@ -973,7 +986,7 @@ pub unsafe fn path_bezier(
     GdipAddPathBezier(path, x1, y1, x2, y2, x3, y3, x4, y4);
 }
 
-pub unsafe fn path_close(path: *mut GpPath) {
+pub(crate) unsafe fn path_close(path: *mut GpPath) {
     GdipClosePathFigure(path);
 }
 

@@ -12,7 +12,9 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
 };
 
+use crate::config::is_process_excluded;
 use crate::memory::cleaner::utf16_cstr_to_string;
+use crate::memory::winapi::ScopedPrivileges;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessMemoryInfo {
@@ -36,6 +38,7 @@ pub struct ProcessGroupSummary {
 }
 
 pub fn list_processes(exclusions: &[String]) -> Vec<ProcessMemoryInfo> {
+    let (_priv_guard, _) = ScopedPrivileges::acquire();
     let excluded_set: HashSet<String> = exclusions.iter().map(|s| s.to_lowercase()).collect();
     let mut list = Vec::with_capacity(256);
 
@@ -92,7 +95,7 @@ pub fn list_processes(exclusions: &[String]) -> Vec<ProcessMemoryInfo> {
                     }
 
                     if working_set > 0 || private_bytes > 0 {
-                        let is_excluded = excluded_set.contains(&name.to_lowercase());
+                        let is_excluded = is_process_excluded(&name, &excluded_set);
                         list.push(ProcessMemoryInfo {
                             pid,
                             name,
@@ -113,7 +116,7 @@ pub fn list_processes(exclusions: &[String]) -> Vec<ProcessMemoryInfo> {
         CloseHandle(snapshot);
     }
 
-    list.sort_by(|a, b| b.working_set_bytes.cmp(&a.working_set_bytes));
+    list.sort_by_key(|p| std::cmp::Reverse(p.working_set_bytes));
     list
 }
 
@@ -140,6 +143,6 @@ pub fn group_processes(processes: &[ProcessMemoryInfo]) -> Vec<ProcessGroupSumma
     }
 
     let mut groups: Vec<ProcessGroupSummary> = map.into_values().collect();
-    groups.sort_by(|a, b| b.total_working_set_bytes.cmp(&a.total_working_set_bytes));
+    groups.sort_by_key(|g| std::cmp::Reverse(g.total_working_set_bytes));
     groups
 }

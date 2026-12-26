@@ -1,5 +1,7 @@
 use std::ffi::c_void;
+use std::rc::Rc;
 
+use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
@@ -9,6 +11,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     SRCCOPY,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
@@ -17,24 +20,25 @@ use windows_sys::Win32::UI::Shell::{
     NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, LoadCursorW, RegisterClassExW,
-    SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_DROPSHADOW,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, ICONINFO, IDC_ARROW, IDC_HAND, MSG, SW_SHOW,
-    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    ChangeWindowMessageFilterEx, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyWindow, GetCursorPos, GetWindowLongPtrW, IsWindow, LoadCursorW, PostMessageW,
+    RegisterClassExW, RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
+    ShowWindow, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, ICONINFO, IDC_ARROW,
+    IDC_HAND, MSGFLT_ALLOW, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 
 use crate::gui::icons::{draw_hugeicon, HugeIcon};
 use crate::gui::renderer::{Canvas, FontSet, RectF, RenderEngine, TextAlign};
 use crate::gui::theme::{palette, telemetry_status_color};
 use crate::i18n::Strings;
+use crate::memory::format_bytes;
 use crate::memory::stats::MemoryStats;
 use crate::memory::winapi::to_wide_null;
-use crate::memory::format_bytes;
 
 pub const WM_TRAYICON: u32 = WM_APP + 10;
+pub const WM_TRAY_ACTION: u32 = WM_APP + 11;
 const TRAY_UID: u32 = 0x5241;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,28 +48,65 @@ pub enum TrayAction {
     Quit,
 }
 
-pub struct NativeTray {
+impl TrayAction {
+    pub fn to_wparam(self) -> WPARAM {
+        match self {
+            TrayAction::ShowWindow => 1,
+            TrayAction::CleanNow => 2,
+            TrayAction::Quit => 3,
+        }
+    }
+
+    pub fn from_wparam(v: WPARAM) -> Option<Self> {
+        match v {
+            1 => Some(TrayAction::ShowWindow),
+            2 => Some(TrayAction::CleanNow),
+            3 => Some(TrayAction::Quit),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) struct NativeTray {
     hwnd: HWND,
     hicon: HICON,
     last_percent_int: i32,
     added: bool,
+    taskbar_created_msg: u32,
+    popup_hwnd: HWND,
 }
 
 impl NativeTray {
     pub fn new(hwnd: HWND, initial_percent: f32, tooltip: &str) -> Self {
         let pct_int = initial_percent.round().clamp(0.0, 99.0) as i32;
         let hicon = create_geist_tray_icon(pct_int as u8);
+        let taskbar_created_msg = unsafe {
+            let msg = RegisterWindowMessageW(to_wide_null("TaskbarCreated").as_ptr());
+            if msg != 0 {
+                let _ = ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, std::ptr::null_mut());
+            }
+            msg
+        };
         let mut tray = Self {
             hwnd,
             hicon,
             last_percent_int: pct_int,
             added: false,
+            taskbar_created_msg,
+            popup_hwnd: std::ptr::null_mut(),
         };
         tray.add(tooltip);
         tray
     }
 
+    pub fn taskbar_created_msg(&self) -> u32 {
+        self.taskbar_created_msg
+    }
+
     fn add(&mut self, tooltip: &str) {
+        if self.hicon.is_null() {
+            self.hicon = create_geist_tray_icon(self.last_percent_int.clamp(0, 99) as u8);
+        }
         let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = self.hwnd;
@@ -77,13 +118,18 @@ impl NativeTray {
 
         unsafe {
             self.added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+            if !self.added {
+                self.added = Shell_NotifyIconW(NIM_MODIFY, &nid) != 0;
+            }
         }
     }
 
+    pub fn readd(&mut self, tooltip: &str) {
+        self.added = false;
+        self.add(tooltip);
+    }
+
     pub fn update(&mut self, percent: f32, tooltip: &str) {
-        if !self.added {
-            return;
-        }
         let pct_int = percent.round().clamp(0.0, 99.0) as i32;
         let icon_changed = pct_int != self.last_percent_int;
         if icon_changed {
@@ -99,6 +145,11 @@ impl NativeTray {
             }
         }
 
+        if !self.added {
+            self.add(tooltip);
+            return;
+        }
+
         let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = self.hwnd;
@@ -112,25 +163,54 @@ impl NativeTray {
         write_tip(&mut nid.szTip, tooltip);
 
         unsafe {
-            Shell_NotifyIconW(NIM_MODIFY, &nid);
+            if Shell_NotifyIconW(NIM_MODIFY, &nid) == 0 {
+                self.added = false;
+            }
         }
     }
 
-    pub fn show_geist_menu(
-        &self,
-        engine: &RenderEngine,
+    pub fn close_popup(&mut self) {
+        unsafe {
+            if !self.popup_hwnd.is_null() {
+                if IsWindow(self.popup_hwnd) != 0 {
+                    DestroyWindow(self.popup_hwnd);
+                }
+                self.popup_hwnd = std::ptr::null_mut();
+            }
+        }
+    }
+
+    pub fn open_geist_menu(
+        &mut self,
+        engine: Rc<RenderEngine>,
         fonts: &FontSet,
         stats: &MemoryStats,
         dark_mode: bool,
         dpi: u32,
         strings: &'static Strings,
-    ) -> Option<TrayAction> {
-        show_custom_geist_popup(engine, fonts, stats, dark_mode, dpi, strings)
+    ) {
+        self.close_popup();
+        let popup_fonts = PopupFonts {
+            label_sm: fonts.label_sm.clone(),
+            mono_med: fonts.mono_med.clone(),
+            body_sm: fonts.body_sm.clone(),
+            body_md: fonts.body_md.clone(),
+        };
+        self.popup_hwnd = spawn_custom_geist_popup(
+            self.hwnd,
+            engine,
+            popup_fonts,
+            stats,
+            dark_mode,
+            dpi,
+            strings,
+        );
     }
 }
 
 impl Drop for NativeTray {
     fn drop(&mut self) {
+        self.close_popup();
         unsafe {
             if self.added {
                 let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
@@ -154,9 +234,17 @@ fn write_tip(dst: &mut [u16], text: &str) {
     }
 }
 
-struct PopupState<'a> {
-    engine: &'a RenderEngine,
-    fonts: &'a FontSet,
+struct PopupFonts {
+    label_sm: IDWriteTextFormat,
+    mono_med: IDWriteTextFormat,
+    body_sm: IDWriteTextFormat,
+    body_md: IDWriteTextFormat,
+}
+
+struct PopupState {
+    owner_hwnd: HWND,
+    engine: Rc<RenderEngine>,
+    fonts: PopupFonts,
     stats: MemoryStats,
     dark_mode: bool,
     scale: f32,
@@ -166,18 +254,17 @@ struct PopupState<'a> {
     hovered: Option<usize>,
     tracking: bool,
     item_rects: [(RectF, TrayAction); 3],
-    selected: Option<TrayAction>,
-    done: bool,
 }
 
-fn show_custom_geist_popup(
-    engine: &RenderEngine,
-    fonts: &FontSet,
+fn spawn_custom_geist_popup(
+    owner_hwnd: HWND,
+    engine: Rc<RenderEngine>,
+    fonts: PopupFonts,
     stats: &MemoryStats,
     dark_mode: bool,
     dpi: u32,
     strings: &'static Strings,
-) -> Option<TrayAction> {
+) -> HWND {
     let s = dpi as f32 / 96.0;
     let w = (232.0 * s).round() as i32;
     let h = (182.0 * s).round() as i32;
@@ -244,7 +331,7 @@ fn show_custom_geist_popup(
             std::ptr::null(),
         );
         if hwnd.is_null() {
-            return None;
+            return std::ptr::null_mut();
         }
 
         let corner: i32 = 2;
@@ -271,7 +358,8 @@ fn show_custom_geist_popup(
             ),
         ];
 
-        let mut state = PopupState {
+        let state = Box::new(PopupState {
+            owner_hwnd,
             engine,
             fonts,
             stats: stats.clone(),
@@ -283,24 +371,13 @@ fn show_custom_geist_popup(
             hovered: None,
             tracking: false,
             item_rects,
-            selected: None,
-            done: false,
-        };
+        });
 
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut state as *mut PopupState as isize);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         InvalidateRect(hwnd, std::ptr::null(), 0);
-
-        let mut msg: MSG = std::mem::zeroed();
-        while !state.done && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        DestroyWindow(hwnd);
-        state.selected
+        hwnd
     }
 }
 
@@ -310,23 +387,30 @@ unsafe extern "system" fn popup_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PopupState<'_>;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PopupState;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
+
+    if msg == WM_NCDESTROY {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        drop(Box::from_raw(ptr));
+        return 0;
+    }
+
     let st = &mut *ptr;
 
     match msg {
         WM_ERASEBKGND => 1,
         WM_ACTIVATE => {
             if (wparam & 0xFFFF) as u32 == WA_INACTIVE {
-                st.done = true;
+                DestroyWindow(hwnd);
             }
             0
         }
         WM_KEYDOWN => {
             if wparam == VK_ESCAPE as usize {
-                st.done = true;
+                DestroyWindow(hwnd);
             }
             0
         }
@@ -371,9 +455,11 @@ unsafe extern "system" fn popup_wnd_proc(
             let mx = (lparam & 0xFFFF) as i16 as f32;
             let my = ((lparam >> 16) & 0xFFFF) as i16 as f32;
             if let Some((_, act)) = st.item_rects.iter().find(|(r, _)| r.contains(mx, my)) {
-                st.selected = Some(*act);
+                let owner = st.owner_hwnd;
+                let wp = act.to_wparam();
+                PostMessageW(owner, WM_TRAY_ACTION, wp, 0);
             }
-            st.done = true;
+            DestroyWindow(hwnd);
             0
         }
         WM_PAINT => {
@@ -387,7 +473,7 @@ unsafe extern "system" fn popup_wnd_proc(
     }
 }
 
-unsafe fn paint_popup(hdc: windows_sys::Win32::Graphics::Gdi::HDC, st: &PopupState<'_>) {
+unsafe fn paint_popup(hdc: windows_sys::Win32::Graphics::Gdi::HDC, st: &PopupState) {
     let target = match st.engine.create_surface(hdc, st.width, st.height) {
         Some(t) => t,
         None => return,
@@ -400,7 +486,7 @@ unsafe fn paint_popup(hdc: windows_sys::Win32::Graphics::Gdi::HDC, st: &PopupSta
     let h = st.height as f32;
 
     {
-        let c = Canvas::new(st.engine, &target);
+        let c = Canvas::new(&st.engine, &target);
         c.fill_rect(RectF::new(0.0, 0.0, w, h), p.elevated);
         c.stroke_round_rect(RectF::new(0.0, 0.0, w, h), 8.0 * s, p.hairline, 1.0);
 
@@ -497,6 +583,19 @@ const DIGITS_5X7: [[u8; 7]; 10] = [
     [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
 ];
 
+pub(crate) fn build_icon_and_mask_32x32(pixels: &[u8]) -> [u8; 128] {
+    let mut mask = [0u8; 128];
+    for y in 0..32usize {
+        for x in 0..32usize {
+            let alpha = pixels[(y * 32 + x) * 4 + 3];
+            if alpha == 0 {
+                mask[y * 4 + (x / 8)] |= 1u8 << (7 - (x % 8));
+            }
+        }
+    }
+    mask
+}
+
 pub fn create_geist_tray_icon(percent: u8) -> HICON {
     const W: i32 = 32;
     const H: i32 = 32;
@@ -590,11 +689,19 @@ pub fn create_geist_tray_icon(percent: u8) -> HICON {
         DeleteDC(hdc);
 
         if hbm_color.is_null() || bits.is_null() {
+            if !hbm_color.is_null() {
+                DeleteObject(hbm_color);
+            }
             return std::ptr::null_mut();
         }
         std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
 
-        let hbm_mask = CreateBitmap(W, H, 1, 1, std::ptr::null());
+        let mask_bits = build_icon_and_mask_32x32(&pixels);
+        let hbm_mask = CreateBitmap(W, H, 1, 1, mask_bits.as_ptr() as *const c_void);
+        if hbm_mask.is_null() {
+            DeleteObject(hbm_color);
+            return std::ptr::null_mut();
+        }
         let ii = ICONINFO {
             fIcon: 1,
             xHotspot: 0,

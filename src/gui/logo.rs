@@ -8,6 +8,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICO
 
 use crate::gui::renderer::{Canvas, PointF, RectF};
 use crate::gui::theme::Palette;
+use crate::gui::tray::build_icon_and_mask_32x32;
 
 pub fn draw_ferram_logo(c: &Canvas<'_>, p: &Palette, r: RectF) {
     let k = r.w / 24.0;
@@ -106,11 +107,19 @@ pub fn create_ferram_window_icon() -> HICON {
         DeleteDC(hdc);
 
         if hbm_color.is_null() || bits.is_null() {
+            if !hbm_color.is_null() {
+                DeleteObject(hbm_color);
+            }
             return std::ptr::null_mut();
         }
         std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
 
-        let hbm_mask = CreateBitmap(W, H, 1, 1, std::ptr::null());
+        let mask_bits = build_icon_and_mask_32x32(&pixels);
+        let hbm_mask = CreateBitmap(W, H, 1, 1, mask_bits.as_ptr() as *const c_void);
+        if hbm_mask.is_null() {
+            DeleteObject(hbm_color);
+            return std::ptr::null_mut();
+        }
         let ii = ICONINFO {
             fIcon: 1,
             xHotspot: 0,

@@ -1,5 +1,6 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, LUID};
 use windows_sys::Win32::Security::{
@@ -125,7 +126,7 @@ pub fn is_elevated() -> bool {
     }
 }
 
-pub fn enable_privilege(privilege_name: &str) -> bool {
+pub fn set_privilege(privilege_name: &str, enable: bool) -> bool {
     unsafe {
         let mut token: HANDLE = std::ptr::null_mut();
         if OpenProcessToken(
@@ -147,18 +148,18 @@ pub fn enable_privilege(privilege_name: &str) -> bool {
             return false;
         }
 
-        let mut tp = TOKEN_PRIVILEGES {
+        let tp = TOKEN_PRIVILEGES {
             PrivilegeCount: 1,
             Privileges: [LUID_AND_ATTRIBUTES {
                 Luid: luid,
-                Attributes: SE_PRIVILEGE_ENABLED,
+                Attributes: if enable { SE_PRIVILEGE_ENABLED } else { 0 },
             }],
         };
 
         let ok = AdjustTokenPrivileges(
             token,
             0,
-            &mut tp,
+            &tp,
             std::mem::size_of::<TOKEN_PRIVILEGES>() as u32,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -168,6 +169,14 @@ pub fn enable_privilege(privilege_name: &str) -> bool {
 
         ok != 0 && err == 0
     }
+}
+
+pub fn enable_privilege(privilege_name: &str) -> bool {
+    set_privilege(privilege_name, true)
+}
+
+pub fn disable_privilege(privilege_name: &str) -> bool {
+    set_privilege(privilege_name, false)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -187,19 +196,78 @@ pub fn enable_all_memory_privileges() -> PrivilegeReport {
     }
 }
 
+pub fn disable_all_memory_privileges() {
+    let _ = disable_privilege("SeDebugPrivilege");
+    let _ = disable_privilege("SeProfileSingleProcessPrivilege");
+    let _ = disable_privilege("SeIncreaseQuotaPrivilege");
+}
+
+static PRIV_REFCOUNT: Mutex<usize> = Mutex::new(0);
+
+pub struct ScopedPrivileges;
+
+impl ScopedPrivileges {
+    pub fn acquire() -> (Self, PrivilegeReport) {
+        let mut guard = PRIV_REFCOUNT.lock().unwrap_or_else(|e| e.into_inner());
+        *guard += 1;
+        let report = enable_all_memory_privileges();
+        (Self, report)
+    }
+}
+
+impl Drop for ScopedPrivileges {
+    fn drop(&mut self) {
+        let mut guard = PRIV_REFCOUNT.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = guard.saturating_sub(1);
+        if *guard == 0 {
+            disable_all_memory_privileges();
+        }
+    }
+}
+
+pub fn quote_windows_arg(arg: &str) -> String {
+    let needs_quotes = arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '"'));
+    if !needs_quotes {
+        return arg.to_string();
+    }
+
+    let mut out = String::with_capacity(arg.len() + 4);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
 pub fn relaunch_as_admin(extra_args: &[String]) -> Result<(), String> {
     let s = i18n::current();
     let exe = std::env::current_exe().map_err(|e| format!("{}: {e}", s.err_exe_path))?;
     let exe_str = exe.to_string_lossy();
     let params = extra_args
         .iter()
-        .map(|a| {
-            if a.contains(' ') {
-                format!("\"{}\"", a.replace('"', "\\\""))
-            } else {
-                a.clone()
-            }
-        })
+        .map(|a| quote_windows_arg(a))
         .collect::<Vec<_>>()
         .join(" ");
 
@@ -239,5 +307,19 @@ mod tests {
             assert_eq!(std::mem::size_of::<SystemFileCacheInformation>(), 64);
             assert_eq!(std::mem::size_of::<MemoryCombineInformationEx>(), 24);
         }
+    }
+
+    #[test]
+    fn test_quote_windows_arg() {
+        assert_eq!(quote_windows_arg("--minimized"), "--minimized");
+        assert_eq!(quote_windows_arg(""), "\"\"");
+        assert_eq!(quote_windows_arg("hello world"), "\"hello world\"");
+        assert_eq!(quote_windows_arg("a\tb"), "\"a\tb\"");
+        assert_eq!(
+            quote_windows_arg(r"C:\Program Files\Ferram\"),
+            r#""C:\Program Files\Ferram\\""#
+        );
+        assert_eq!(quote_windows_arg(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(quote_windows_arg(r#"a\"b"#), r#""a\\\"b""#);
     }
 }

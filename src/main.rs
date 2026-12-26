@@ -2,7 +2,7 @@
 
 use clap::Parser;
 use ferram::cli::{execute_command, Cli};
-use ferram::gui::launch_gui;
+use ferram::gui::launch_gui_with_options;
 
 fn attach_parent_console_if_needed() {
     #[cfg(target_os = "windows")]
@@ -30,11 +30,12 @@ fn main() {
         std::process::exit(code);
     }
 
-    if let Some(l) = cli.lang {
-        ferram::i18n::set_active_language(l.into());
+    let lang_override = cli.lang.map(Into::into);
+    if let Some(l) = lang_override {
+        ferram::i18n::set_active_language(l);
     }
 
-    if let Err(err) = launch_gui(cli.minimized) {
+    if let Err(err) = launch_gui_with_options(cli.minimized, lang_override) {
         attach_parent_console_if_needed();
         eprintln!("{}: {}", ferram::i18n::current().err_prefix, err);
         std::process::exit(1);

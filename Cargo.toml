@@ -1,6 +1,6 @@
 [package]
 name = "ferram"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Ferram — Ultra-lightweight native Rust RAM optimizer & memory cleaner for Windows (DirectWrite GUI + System Tray + CLI)"
 authors = ["Ferram"]

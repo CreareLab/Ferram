@@ -5,6 +5,7 @@ pub mod theme;
 pub mod tray;
 
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,15 +34,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW,
     CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL, GWLP_USERDATA, HICON, ICON_BIG, ICON_SMALL,
     IDC_ARROW, IDC_HAND, MINMAXINFO, MSG, MSGFLT_ALLOW, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
-    SW_RESTORE, SW_SHOW, WM_APP, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+    SW_RESTORE, SW_SHOW, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETICON,
+    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
 };
 
 use crate::autostart::{self, AutoStartMode};
 use crate::config::{
-    append_history, clear_history, default_exclusions, load_history, AppConfig, CleanHistoryEntry,
+    append_history, clear_history, default_exclusions, load_history, take_config_corrupt_warning,
+    AppConfig, CleanHistoryEntry, COOLDOWN_MAX_SECS, COOLDOWN_MIN_SECS, INTERVAL_MAX_MINS,
+    INTERVAL_MIN_MINS, REFRESH_MAX_MS, REFRESH_MIN_MS, THRESHOLD_MAX, THRESHOLD_MIN,
 };
 use crate::gui::icons::{draw_hugeicon, HugeIcon};
 use crate::gui::logo::{create_ferram_window_icon, draw_ferram_logo};
@@ -49,18 +52,18 @@ use crate::gui::renderer::{
     apply_dwm_styling, Canvas, FontSet, PointF, RectF, RenderEngine, TextAlign,
 };
 use crate::gui::theme::{palette, telemetry_status_color, Color, Palette};
-use crate::gui::tray::{NativeTray, TrayAction, WM_TRAYICON};
+use crate::gui::tray::{NativeTray, TrayAction, WM_TRAYICON, WM_TRAY_ACTION};
 use crate::i18n::{self, tr, Language, Strings};
 use crate::memory::cleaner::{run_clean, CleanOptions, CleanReport};
 use crate::memory::stats::MemoryStats;
-use crate::memory::winapi::{
-    enable_all_memory_privileges, is_elevated, relaunch_as_admin, to_wide_null,
-};
+use crate::memory::winapi::{is_elevated, relaunch_as_admin, to_wide_null};
 use crate::memory::{format_bytes, format_bytes_signed};
 
 const TIMER_REFRESH: usize = 1;
 const WM_CLEAN_DONE: u32 = WM_APP + 20;
 const WM_SHOW_EXISTING: u32 = WM_APP + 30;
+const WM_AUTOSTART_STATUS: u32 = WM_APP + 40;
+const THRESHOLD_HYSTERESIS_PCT: f32 = 3.0;
 const WINDOW_CLASS_NAME: &str = "FerramGeistWin32Class";
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\FerramSingleInstanceMutex";
 const IDC_EXCL_EDIT: usize = 2002;
@@ -151,7 +154,7 @@ struct AppState {
     dpi: u32,
     width: i32,
     height: i32,
-    engine: RenderEngine,
+    engine: Rc<RenderEngine>,
     fonts: FontSet,
     edit_bg_brush: HBRUSH,
 
@@ -174,9 +177,14 @@ struct AppState {
     chart: VecDeque<ChartSample>,
     history: Vec<CleanHistoryEntry>,
     autostart_mode: AutoStartMode,
+    autostart_query_inflight: bool,
 
-    last_auto_threshold_clean: Instant,
+    last_auto_threshold_clean: Option<Instant>,
     last_auto_interval_clean: Instant,
+    threshold_rearmed: bool,
+    threshold_backoff_level: u32,
+    is_threshold_auto_clean: bool,
+    slider_dirty: bool,
 
     is_cleaning: bool,
     pending_clean_result: Arc<Mutex<Option<Result<CleanReport, String>>>>,
@@ -362,11 +370,13 @@ impl AppState {
         }
     }
 
-    fn start_clean(&mut self, options: CleanOptions, trigger: &str) {
+    fn start_clean(&mut self, options: CleanOptions, trigger: &str, is_threshold_auto: bool) {
         if self.is_cleaning {
             return;
         }
         self.is_cleaning = true;
+        self.is_threshold_auto_clean = is_threshold_auto;
+        self.last_auto_interval_clean = Instant::now();
         self.banner = Some((self.t().msg_cleaning.to_string(), false));
         let hwnd_raw = self.hwnd as isize;
         let exclusions = self.config.exclusions.clone();
@@ -390,11 +400,24 @@ impl AppState {
 
     fn on_clean_done(&mut self) {
         self.is_cleaning = false;
+        let was_threshold_auto = std::mem::replace(&mut self.is_threshold_auto_clean, false);
         let res = self.pending_clean_result.lock().ok().and_then(|mut g| g.take());
         let st = self.t();
         if let Some(result) = res {
             match result {
                 Ok(report) => {
+                    if was_threshold_auto {
+                        let rearm_line =
+                            self.config.auto_clean_threshold_percent as f32 - THRESHOLD_HYSTERESIS_PCT;
+                        if report.after.physical_percent <= rearm_line {
+                            self.threshold_rearmed = true;
+                            self.threshold_backoff_level = 0;
+                        } else {
+                            self.threshold_rearmed = false;
+                            self.threshold_backoff_level =
+                                (self.threshold_backoff_level + 1).min(5);
+                        }
+                    }
                     let msg = format!(
                         "{} ({}): {:.1}% → {:.1}%  •  {} {} ({} ms)",
                         st.msg_cleaned,
@@ -411,6 +434,10 @@ impl AppState {
                     self.update_tray();
                 }
                 Err(e) => {
+                    if was_threshold_auto {
+                        self.threshold_rearmed = false;
+                        self.threshold_backoff_level = (self.threshold_backoff_level + 1).min(5);
+                    }
                     self.banner = Some((e, true));
                 }
             }
@@ -420,16 +447,46 @@ impl AppState {
         }
     }
 
-    fn update_tray(&mut self) {
-        let tip = format!(
+    fn tray_tooltip(&self) -> String {
+        format!(
             "Ferram — {:.1}% ({} / {})",
             self.stats.physical_percent,
             format_bytes(self.stats.physical_used),
             format_bytes(self.stats.physical_total)
-        );
+        )
+    }
+
+    fn update_tray(&mut self) {
+        let tip = self.tray_tooltip();
         if let Some(ref mut tray) = self.tray {
             tray.update(self.stats.physical_percent, &tip);
         }
+    }
+
+    fn readd_tray(&mut self) {
+        let tip = self.tray_tooltip();
+        if let Some(ref mut tray) = self.tray {
+            tray.readd(&tip);
+        }
+    }
+
+    fn refresh_autostart_async(&mut self) {
+        if self.autostart_query_inflight {
+            return;
+        }
+        self.autostart_query_inflight = true;
+        let hwnd_raw = self.hwnd as isize;
+        std::thread::spawn(move || {
+            let mode = autostart::status();
+            unsafe {
+                PostMessageW(
+                    hwnd_raw as HWND,
+                    WM_AUTOSTART_STATUS,
+                    mode.to_u8() as WPARAM,
+                    0,
+                );
+            }
+        });
     }
 
     fn on_timer_tick(&mut self) {
@@ -446,23 +503,43 @@ impl AppState {
             self.stats = stats;
             self.update_tray();
 
+            let rearm_line =
+                self.config.auto_clean_threshold_percent as f32 - THRESHOLD_HYSTERESIS_PCT;
+            if self.stats.physical_percent <= rearm_line {
+                self.threshold_rearmed = true;
+                self.threshold_backoff_level = 0;
+            }
+
             if !self.is_cleaning {
-                let cooldown = Duration::from_secs(self.config.auto_clean_cooldown_secs);
+                let base_cd = self.config.auto_clean_cooldown_secs;
+                let effective_cooldown = if self.threshold_rearmed {
+                    Duration::from_secs(base_cd)
+                } else {
+                    let mult = 1u64 << self.threshold_backoff_level.min(5);
+                    Duration::from_secs(base_cd.max(60).saturating_mul(mult).min(3600))
+                };
+                let cd_ready = self
+                    .last_auto_threshold_clean
+                    .map(|t| t.elapsed() >= effective_cooldown)
+                    .unwrap_or(true);
+
                 if self.config.auto_clean_threshold_enabled
                     && self.stats.physical_percent >= self.config.auto_clean_threshold_percent as f32
-                    && self.last_auto_threshold_clean.elapsed() >= cooldown
+                    && cd_ready
                 {
-                    self.last_auto_threshold_clean = Instant::now();
+                    self.last_auto_threshold_clean = Some(Instant::now());
                     let opts = self.config.clean_options.clone();
                     let reason = format!(
                         "{} (≥{}%)",
                         self.t().auto_badge,
                         self.config.auto_clean_threshold_percent
                     );
-                    self.start_clean(opts, &reason);
+                    self.start_clean(opts, &reason, true);
                 } else if self.config.auto_clean_interval_enabled
                     && self.last_auto_interval_clean.elapsed()
-                        >= Duration::from_secs(self.config.auto_clean_interval_mins * 60)
+                        >= Duration::from_secs(
+                            self.config.auto_clean_interval_mins.saturating_mul(60),
+                        )
                 {
                     self.last_auto_interval_clean = Instant::now();
                     let opts = self.config.clean_options.clone();
@@ -472,7 +549,7 @@ impl AppState {
                         self.config.auto_clean_interval_mins,
                         self.t().unit_min
                     );
-                    self.start_clean(opts, &reason);
+                    self.start_clean(opts, &reason, false);
                 }
             }
 
@@ -488,33 +565,36 @@ impl AppState {
             WM_LBUTTONUP | WM_LBUTTONDBLCLK => self.show_from_tray(),
             WM_RBUTTONUP => {
                 let strings = self.t();
-                let action = self.tray.as_ref().and_then(|t| {
-                    t.show_geist_menu(
-                        &self.engine,
+                let engine = Rc::clone(&self.engine);
+                if let Some(ref mut tray) = self.tray {
+                    tray.open_geist_menu(
+                        engine,
                         &self.fonts,
                         &self.stats,
                         self.config.dark_mode,
                         self.dpi,
                         strings,
-                    )
-                });
-                if let Some(act) = action {
-                    match act {
-                        TrayAction::ShowWindow => self.show_from_tray(),
-                        TrayAction::CleanNow => {
-                            let opts = self.config.clean_options.clone();
-                            self.start_clean(opts, strings.tray_trigger);
-                        }
-                        TrayAction::Quit => {
-                            self.allow_close = true;
-                            unsafe {
-                                DestroyWindow(self.hwnd);
-                            }
-                        }
-                    }
+                    );
                 }
             }
             _ => {}
+        }
+    }
+
+    fn handle_tray_action(&mut self, act: TrayAction) {
+        let strings = self.t();
+        match act {
+            TrayAction::ShowWindow => self.show_from_tray(),
+            TrayAction::CleanNow => {
+                let opts = self.config.clean_options.clone();
+                self.start_clean(opts, strings.tray_trigger, false);
+            }
+            TrayAction::Quit => {
+                self.allow_close = true;
+                unsafe {
+                    DestroyWindow(self.hwnd);
+                }
+            }
         }
     }
 
@@ -534,18 +614,47 @@ impl AppState {
         let frac = ((mx - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
         match kind {
             SliderKind::Threshold => {
-                self.config.auto_clean_threshold_percent = (40.0 + frac * 55.0).round() as u8;
+                let span = (THRESHOLD_MAX - THRESHOLD_MIN) as f32;
+                let next = (THRESHOLD_MIN as f32 + frac * span).round() as u8;
+                if self.config.auto_clean_threshold_percent != next {
+                    self.config.auto_clean_threshold_percent =
+                        next.clamp(THRESHOLD_MIN, THRESHOLD_MAX);
+                    self.threshold_rearmed = true;
+                    self.threshold_backoff_level = 0;
+                    self.slider_dirty = true;
+                }
             }
             SliderKind::Cooldown => {
-                let val = (15.0 + frac * 585.0) / 5.0;
-                self.config.auto_clean_cooldown_secs = (val.round() as u64 * 5).clamp(15, 600);
+                let span = (COOLDOWN_MAX_SECS - COOLDOWN_MIN_SECS) as f32;
+                let val = (COOLDOWN_MIN_SECS as f32 + frac * span) / 5.0;
+                let next = (val.round() as u64 * 5).clamp(COOLDOWN_MIN_SECS, COOLDOWN_MAX_SECS);
+                if self.config.auto_clean_cooldown_secs != next {
+                    self.config.auto_clean_cooldown_secs = next;
+                    self.slider_dirty = true;
+                }
             }
             SliderKind::Interval => {
-                let val = (5.0 + frac * 235.0) / 5.0;
-                self.config.auto_clean_interval_mins = (val.round() as u64 * 5).clamp(5, 240);
+                let span = (INTERVAL_MAX_MINS - INTERVAL_MIN_MINS) as f32;
+                let val = (INTERVAL_MIN_MINS as f32 + frac * span) / 5.0;
+                let next = (val.round() as u64 * 5).clamp(INTERVAL_MIN_MINS, INTERVAL_MAX_MINS);
+                if self.config.auto_clean_interval_mins != next {
+                    self.config.auto_clean_interval_mins = next;
+                    self.slider_dirty = true;
+                }
             }
         }
-        let _ = self.config.save();
+    }
+
+    fn finish_slider_drag(&mut self) {
+        if self.dragging_slider.take().is_some() {
+            unsafe {
+                ReleaseCapture();
+            }
+        }
+        if self.slider_dirty {
+            self.slider_dirty = false;
+            let _ = self.config.save();
+        }
     }
 
     fn autostart_label(&self) -> &'static str {
@@ -565,7 +674,7 @@ impl AppState {
             Action::SwitchTab(t) => {
                 self.tab = t;
                 if t == Tab::Settings {
-                    self.autostart_mode = autostart::status();
+                    self.refresh_autostart_async();
                 }
                 self.sync_child_controls();
             }
@@ -610,8 +719,15 @@ impl AppState {
                 return;
             }
             Action::ElevateAdmin => {
+                let lang_code = match self.config.language {
+                    Language::Vi => "vi",
+                    Language::En => "en",
+                    Language::Zh => "zh",
+                    Language::Ru => "ru",
+                };
+                let args = vec!["--lang".to_string(), lang_code.to_string()];
                 self.release_instance_mutex();
-                match relaunch_as_admin(&[]) {
+                match relaunch_as_admin(&args) {
                     Ok(()) => {
                         self.allow_close = true;
                         unsafe {
@@ -632,7 +748,7 @@ impl AppState {
             Action::CleanNow => {
                 let opts = self.config.clean_options.clone();
                 let mode = self.active_mode_name();
-                self.start_clean(opts, mode);
+                self.start_clean(opts, mode, false);
             }
             Action::ApplyPreset(kind) => {
                 self.config.clean_options = match kind {
@@ -691,10 +807,13 @@ impl AppState {
             Action::ToggleAutoThreshold => {
                 self.config.auto_clean_threshold_enabled =
                     !self.config.auto_clean_threshold_enabled;
+                self.threshold_rearmed = true;
+                self.threshold_backoff_level = 0;
                 save_cfg = true;
             }
             Action::ToggleAutoInterval => {
                 self.config.auto_clean_interval_enabled = !self.config.auto_clean_interval_enabled;
+                self.last_auto_interval_clean = Instant::now();
                 save_cfg = true;
             }
             Action::SliderTrack(kind) => {
@@ -711,16 +830,25 @@ impl AppState {
                             self.autostart_mode = AutoStartMode::Disabled;
                             self.banner = Some((st.msg_autostart_off.to_string(), false));
                         }
-                        Err(e) => self.banner = Some((e, true)),
+                        Err(e) => {
+                            self.refresh_autostart_async();
+                            self.banner = Some((e, true));
+                        }
                     }
                 } else {
                     match autostart::enable() {
                         Ok(mode) => {
                             self.autostart_mode = mode;
-                            self.banner = Some((
-                                format!("{}: {}", st.msg_autostart_on, self.autostart_label()),
-                                false,
-                            ));
+                            let detail = if self.is_admin
+                                && mode == AutoStartMode::RegistryCurrentUser
+                                && !autostart::is_current_exe_in_protected_dir()
+                            {
+                                st.msg_autostart_portable_note
+                            } else {
+                                self.autostart_label()
+                            };
+                            self.banner =
+                                Some((format!("{}: {}", st.msg_autostart_on, detail), false));
                         }
                         Err(e) => self.banner = Some((e, true)),
                     }
@@ -784,13 +912,13 @@ impl AppState {
         self.hits.clear();
         self.chart_plot_rect = None;
 
-        let engine_ptr: *const RenderEngine = &self.engine;
+        let engine_rc = Rc::clone(&self.engine);
         let target = match self.surface.clone() {
             Some(t) => t,
             None => return,
         };
         let mem_dc = unsafe { target.GetMemoryDC().0 as HDC };
-        let canvas = unsafe { Canvas::new(&*engine_ptr, &target) };
+        let canvas = Canvas::new(&engine_rc, &target);
 
         canvas.fill_rect(RectF::new(0.0, 0.0, w, h), p.canvas);
 
@@ -1517,13 +1645,17 @@ impl AppState {
         cy += 34.0 * s;
 
         let half = (c1.w - 56.0 * s) * 0.5;
+        let th_frac = (self.config.auto_clean_threshold_percent as f32 - THRESHOLD_MIN as f32)
+            / (THRESHOLD_MAX - THRESHOLD_MIN) as f32;
+        let cd_frac = (self.config.auto_clean_cooldown_secs as f32 - COOLDOWN_MIN_SECS as f32)
+            / (COOLDOWN_MAX_SECS - COOLDOWN_MIN_SECS) as f32;
         self.draw_geist_slider(
             c,
             p,
             RectF::new(c1.x + 18.0 * s, cy, half, 42.0 * s),
             st.lbl_threshold,
             &format!("{}%", self.config.auto_clean_threshold_percent),
-            (self.config.auto_clean_threshold_percent as f32 - 40.0) / 55.0,
+            th_frac,
             SliderKind::Threshold,
         );
         self.draw_geist_slider(
@@ -1532,7 +1664,7 @@ impl AppState {
             RectF::new(c1.x + 38.0 * s + half, cy, half, 42.0 * s),
             st.lbl_cooldown,
             &format!("{} {}", self.config.auto_clean_cooldown_secs, st.unit_sec),
-            (self.config.auto_clean_cooldown_secs as f32 - 15.0) / 585.0,
+            cd_frac,
             SliderKind::Cooldown,
         );
         cy += 48.0 * s;
@@ -1549,13 +1681,15 @@ impl AppState {
             Action::ToggleAutoInterval,
         );
         cy += 34.0 * s;
+        let iv_frac = (self.config.auto_clean_interval_mins as f32 - INTERVAL_MIN_MINS as f32)
+            / (INTERVAL_MAX_MINS - INTERVAL_MIN_MINS) as f32;
         self.draw_geist_slider(
             c,
             p,
             RectF::new(c1.x + 18.0 * s, cy, half, 40.0 * s),
             st.lbl_interval,
             &format!("{} {}", self.config.auto_clean_interval_mins, st.unit_min),
-            (self.config.auto_clean_interval_mins as f32 - 5.0) / 235.0,
+            iv_frac,
             SliderKind::Interval,
         );
 
@@ -2077,6 +2211,7 @@ impl AppState {
         self.hits.push(HitRegion { rect: r, action });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_app_btn(
         &mut self,
         c: &Canvas<'_>,
@@ -2222,6 +2357,7 @@ impl AppState {
         self.hits.push(HitRegion { rect: r, action });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_geist_slider(
         &mut self,
         c: &Canvas<'_>,
@@ -2308,6 +2444,13 @@ fn draw_scrollbar(c: &Canvas<'_>, p: &Palette, view: RectF, scroll: i32, max_scr
 }
 
 pub fn launch_gui(start_minimized_flag: bool) -> Result<(), String> {
+    launch_gui_with_options(start_minimized_flag, None)
+}
+
+pub fn launch_gui_with_options(
+    start_minimized_flag: bool,
+    lang_override: Option<Language>,
+) -> Result<(), String> {
     let instance_mutex = match AppState::acquire_instance_mutex() {
         Some(h) => h,
         None => {
@@ -2324,10 +2467,18 @@ pub fn launch_gui(start_minimized_flag: bool) -> Result<(), String> {
         }
     };
 
-    let _ = enable_all_memory_privileges();
-    let engine = RenderEngine::new()?;
+    let engine = Rc::new(RenderEngine::new()?);
 
-    let config = AppConfig::load();
+    let mut config = AppConfig::load();
+    if let Some(lang) = lang_override {
+        config.language = lang;
+        i18n::set_active_language(lang);
+    }
+    let initial_banner = if take_config_corrupt_warning() {
+        Some((tr(config.language).msg_config_corrupt.to_string(), true))
+    } else {
+        None
+    };
     let initial_stats = MemoryStats::collect().unwrap_or_default();
     let start_hidden = start_minimized_flag || config.start_minimized;
 
@@ -2450,12 +2601,17 @@ pub fn launch_gui(start_minimized_flag: bool) -> Result<(), String> {
             stats: initial_stats,
             chart,
             history: load_history(),
-            autostart_mode: autostart::status(),
-            last_auto_threshold_clean: Instant::now() - Duration::from_secs(3600),
+            autostart_mode: autostart::registry_status_fast(),
+            autostart_query_inflight: false,
+            last_auto_threshold_clean: None,
             last_auto_interval_clean: Instant::now(),
+            threshold_rearmed: true,
+            threshold_backoff_level: 0,
+            is_threshold_auto_clean: false,
+            slider_dirty: false,
             is_cleaning: false,
             pending_clean_result: Arc::new(Mutex::new(None)),
-            banner: None,
+            banner: initial_banner,
             mouse_x: -1.0,
             mouse_y: -1.0,
             tracking_mouse: false,
@@ -2471,10 +2627,11 @@ pub fn launch_gui(start_minimized_flag: bool) -> Result<(), String> {
         state.update_window_icon();
         state.update_edit_placeholders();
         state.sync_child_controls();
+        state.refresh_autostart_async();
 
         if config.clean_on_startup {
             let trig = tr(config.language).auto_badge;
-            state.start_clean(config.clean_options.clone(), trig);
+            state.start_clean(config.clean_options.clone(), trig, false);
         }
 
         let state_ptr = Box::into_raw(state);
@@ -2483,7 +2640,9 @@ pub fn launch_gui(start_minimized_flag: bool) -> Result<(), String> {
         SetTimer(
             hwnd,
             TIMER_REFRESH,
-            config.refresh_interval_ms.clamp(500, 5000) as u32,
+            config
+                .refresh_interval_ms
+                .clamp(REFRESH_MIN_MS, REFRESH_MAX_MS) as u32,
             None,
         );
 
@@ -2546,8 +2705,9 @@ unsafe extern "system" fn wnd_proc(
             let new_dpi = (wparam & 0xFFFF) as u32;
             if new_dpi >= 96 {
                 state.dpi = new_dpi;
-                state.fonts = FontSet::new(&state.engine.dwrite, new_dpi);
-                SendMessageW(state.excl_edit, WM_SETFONT, state.fonts.edit_hfont as WPARAM, 1);
+                let new_fonts = FontSet::new(&state.engine.dwrite, new_dpi);
+                SendMessageW(state.excl_edit, WM_SETFONT, new_fonts.edit_hfont as WPARAM, 1);
+                state.fonts = new_fonts;
             }
             let suggested = &*(lparam as *const RECT);
             SetWindowPos(
@@ -2587,6 +2747,20 @@ unsafe extern "system" fn wnd_proc(
 
         WM_TRAYICON => {
             state.handle_tray_message(lparam);
+            0
+        }
+
+        WM_TRAY_ACTION => {
+            if let Some(act) = TrayAction::from_wparam(wparam) {
+                state.handle_tray_action(act);
+            }
+            0
+        }
+
+        WM_AUTOSTART_STATUS => {
+            state.autostart_query_inflight = false;
+            state.autostart_mode = AutoStartMode::from_u8(wparam as u8);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
             0
         }
 
@@ -2682,10 +2856,9 @@ unsafe extern "system" fn wnd_proc(
             0
         }
 
-        WM_LBUTTONUP => {
-            if state.dragging_slider.is_some() {
-                state.dragging_slider = None;
-                ReleaseCapture();
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            if state.dragging_slider.is_some() || state.slider_dirty {
+                state.finish_slider_drag();
             }
             0
         }
@@ -2726,6 +2899,17 @@ unsafe extern "system" fn wnd_proc(
             0
         }
 
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            let is_taskbar_created = state
+                .tray
+                .as_ref()
+                .map(|t| t.taskbar_created_msg() != 0 && msg == t.taskbar_created_msg())
+                .unwrap_or(false);
+            if is_taskbar_created {
+                state.readd_tray();
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }
