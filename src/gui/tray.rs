@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::rc::Rc;
 
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC,
@@ -13,7 +13,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+    GetAsyncKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_LBUTTON,
+    VK_MBUTTON, VK_RBUTTON,
 };
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -21,12 +22,13 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyWindow, GetCursorPos, GetWindowLongPtrW, IsWindow, LoadCursorW, PostMessageW,
-    RegisterClassExW, RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
-    ShowWindow, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, ICONINFO, IDC_ARROW,
-    IDC_HAND, MSGFLT_ALLOW, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DestroyWindow, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsWindow,
+    KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, CS_DROPSHADOW, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, HICON, ICONINFO, IDC_ARROW, IDC_HAND, MSGFLT_ALLOW, SW_SHOW,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use crate::gui::icons::{draw_hugeicon, HugeIcon};
@@ -39,7 +41,9 @@ use crate::memory::winapi::to_wide_null;
 
 pub const WM_TRAYICON: u32 = WM_APP + 10;
 pub const WM_TRAY_ACTION: u32 = WM_APP + 11;
+pub const WM_TRAY_POPUP_CLOSED: u32 = WM_APP + 12;
 const TRAY_UID: u32 = 0x5241;
+const POPUP_WATCH_TIMER: usize = 77;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
@@ -169,6 +173,12 @@ impl NativeTray {
         }
     }
 
+    pub fn on_popup_closed(&mut self, closed_hwnd: HWND) {
+        if self.popup_hwnd == closed_hwnd {
+            self.popup_hwnd = std::ptr::null_mut();
+        }
+    }
+
     pub fn close_popup(&mut self) {
         unsafe {
             if !self.popup_hwnd.is_null() {
@@ -253,7 +263,17 @@ struct PopupState {
     strings: &'static Strings,
     hovered: Option<usize>,
     tracking: bool,
+    closing: bool,
+    got_foreground: bool,
     item_rects: [(RectF, TrayAction); 3],
+}
+
+unsafe fn close_popup_once(hwnd: HWND, st: &mut PopupState) {
+    if !st.closing {
+        st.closing = true;
+        let _ = KillTimer(hwnd, POPUP_WATCH_TIMER);
+        DestroyWindow(hwnd);
+    }
 }
 
 fn spawn_custom_geist_popup(
@@ -370,12 +390,17 @@ fn spawn_custom_geist_popup(
             strings,
             hovered: None,
             tracking: false,
+            closing: false,
+            got_foreground: false,
             item_rects,
         });
 
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+        let state_ptr = Box::into_raw(state);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
+        (*state_ptr).got_foreground = GetForegroundWindow() == hwnd;
+        SetTimer(hwnd, POPUP_WATCH_TIMER, 60, None);
         InvalidateRect(hwnd, std::ptr::null(), 0);
         hwnd
     }
@@ -393,8 +418,10 @@ unsafe extern "system" fn popup_wnd_proc(
     }
 
     if msg == WM_NCDESTROY {
+        let owner = (*ptr).owner_hwnd;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         drop(Box::from_raw(ptr));
+        PostMessageW(owner, WM_TRAY_POPUP_CLOSED, 0, hwnd as LPARAM);
         return 0;
     }
 
@@ -404,13 +431,45 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_ERASEBKGND => 1,
         WM_ACTIVATE => {
             if (wparam & 0xFFFF) as u32 == WA_INACTIVE {
-                DestroyWindow(hwnd);
+                close_popup_once(hwnd, st);
+            } else {
+                st.got_foreground = true;
             }
             0
         }
         WM_KEYDOWN => {
             if wparam == VK_ESCAPE as usize {
-                DestroyWindow(hwnd);
+                close_popup_once(hwnd, st);
+            }
+            0
+        }
+        WM_TIMER => {
+            if wparam == POPUP_WATCH_TIMER && !st.closing {
+                if st.got_foreground {
+                    if GetForegroundWindow() != hwnd {
+                        close_popup_once(hwnd, st);
+                    }
+                } else if (GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8000) != 0 {
+                    close_popup_once(hwnd, st);
+                } else {
+                    let down = (GetAsyncKeyState(VK_LBUTTON as i32)
+                        | GetAsyncKeyState(VK_RBUTTON as i32)
+                        | GetAsyncKeyState(VK_MBUTTON as i32)) as u16
+                        & 0x8000;
+                    if down != 0 {
+                        let mut pt = POINT { x: 0, y: 0 };
+                        let mut wr: RECT = std::mem::zeroed();
+                        if GetCursorPos(&mut pt) != 0 && GetWindowRect(hwnd, &mut wr) != 0 {
+                            let inside = pt.x >= wr.left
+                                && pt.x <= wr.right
+                                && pt.y >= wr.top
+                                && pt.y <= wr.bottom;
+                            if !inside {
+                                close_popup_once(hwnd, st);
+                            }
+                        }
+                    }
+                }
             }
             0
         }
@@ -459,7 +518,7 @@ unsafe extern "system" fn popup_wnd_proc(
                 let wp = act.to_wparam();
                 PostMessageW(owner, WM_TRAY_ACTION, wp, 0);
             }
-            DestroyWindow(hwnd);
+            close_popup_once(hwnd, st);
             0
         }
         WM_PAINT => {

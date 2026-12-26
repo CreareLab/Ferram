@@ -15,6 +15,8 @@ fn attach_parent_console_if_needed() {
 }
 
 fn main() {
+    ferram::memory::winapi::harden_dll_search_path();
+
     let raw_args: Vec<String> = std::env::args().collect();
     let is_pure_gui_launch =
         raw_args.len() == 1 || (raw_args.len() == 2 && raw_args[1] == "--minimized");

@@ -2,9 +2,10 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::autostart::{self, AutoStartMode};
+use crate::autostart::{self, AutoStartMode, StartupMigrationNotice};
 use crate::config::{
     append_history, take_config_corrupt_warning, AppConfig, CleanHistoryEntry, COOLDOWN_MIN_SECS,
+    THRESHOLD_MAX, THRESHOLD_MIN,
 };
 use crate::i18n::{self, Language};
 use crate::memory::cleaner::{
@@ -246,7 +247,18 @@ pub fn execute_command(cmd: Commands, lang_override: Option<CliLang>) -> i32 {
         },
         Commands::Autostart { action } => match action {
             AutostartAction::Status => {
-                println!("{}: {}", s.opt_autostart, autostart::status().label());
+                let (mode, notice) = autostart::reconcile_on_startup();
+                println!("{}: {}", s.opt_autostart, mode.label());
+                if let Some(n) = notice {
+                    match n {
+                        StartupMigrationNotice::MigratedUnsafeTaskToRegistry => {
+                            println!("  {}", s.msg_autostart_migrated_reg);
+                        }
+                        StartupMigrationNotice::LegacyTaskNeedsAdminUpgrade => {
+                            println!("  {}", s.msg_autostart_legacy_upgrade);
+                        }
+                    }
+                }
                 0
             }
             AutostartAction::Enable => match autostart::enable() {
@@ -563,8 +575,9 @@ fn cmd_watch(
         Preset::Gentle => CleanOptions::gentle(),
         Preset::Deep => CleanOptions::deep(),
     };
-    let threshold = threshold.clamp(30, 98);
+    let threshold = threshold.clamp(THRESHOLD_MIN, THRESHOLD_MAX);
     let base_cooldown_secs = cooldown.max(COOLDOWN_MIN_SECS);
+    let max_backoff_secs = base_cooldown_secs.max(3600);
     let interval_dur = if interval_mins > 0 {
         Some(Duration::from_secs(interval_mins.saturating_mul(60)))
     } else {
@@ -602,7 +615,12 @@ fn cmd_watch(
                 Duration::from_secs(base_cooldown_secs)
             } else {
                 let mult = 1u64 << backoff_level.min(5);
-                Duration::from_secs(base_cooldown_secs.max(60).saturating_mul(mult).min(3600))
+                Duration::from_secs(
+                    base_cooldown_secs
+                        .max(60)
+                        .saturating_mul(mult)
+                        .min(max_backoff_secs),
+                )
             };
             let cooldown_ready = last_clean
                 .map(|t| now.duration_since(t) >= effective_cooldown)

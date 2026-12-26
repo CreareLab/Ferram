@@ -40,7 +40,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
 };
 
-use crate::autostart::{self, AutoStartMode};
+use crate::autostart::{self, AutoStartMode, StartupMigrationNotice};
 use crate::config::{
     append_history, clear_history, default_exclusions, load_history, take_config_corrupt_warning,
     AppConfig, CleanHistoryEntry, COOLDOWN_MAX_SECS, COOLDOWN_MIN_SECS, INTERVAL_MAX_MINS,
@@ -52,7 +52,9 @@ use crate::gui::renderer::{
     apply_dwm_styling, Canvas, FontSet, PointF, RectF, RenderEngine, TextAlign,
 };
 use crate::gui::theme::{palette, telemetry_status_color, Color, Palette};
-use crate::gui::tray::{NativeTray, TrayAction, WM_TRAYICON, WM_TRAY_ACTION};
+use crate::gui::tray::{
+    NativeTray, TrayAction, WM_TRAYICON, WM_TRAY_ACTION, WM_TRAY_POPUP_CLOSED,
+};
 use crate::i18n::{self, tr, Language, Strings};
 use crate::memory::cleaner::{run_clean, CleanOptions, CleanReport};
 use crate::memory::stats::MemoryStats;
@@ -62,8 +64,23 @@ use crate::memory::{format_bytes, format_bytes_signed};
 const TIMER_REFRESH: usize = 1;
 const WM_CLEAN_DONE: u32 = WM_APP + 20;
 const WM_SHOW_EXISTING: u32 = WM_APP + 30;
-const WM_AUTOSTART_STATUS: u32 = WM_APP + 40;
+const WM_AUTOSTART_EVENT: u32 = WM_APP + 40;
 const THRESHOLD_HYSTERESIS_PCT: f32 = 3.0;
+
+type PendingCleanOutput = (Result<CleanReport, String>, Option<Vec<CleanHistoryEntry>>);
+
+enum AutostartAsyncEvent {
+    Status {
+        seq: u64,
+        mode: AutoStartMode,
+        notice: Option<StartupMigrationNotice>,
+    },
+    Toggled {
+        seq: u64,
+        disabling: bool,
+        result: Result<(AutoStartMode, bool), String>,
+    },
+}
 const WINDOW_CLASS_NAME: &str = "FerramGeistWin32Class";
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\FerramSingleInstanceMutex";
 const IDC_EXCL_EDIT: usize = 2002;
@@ -177,7 +194,9 @@ struct AppState {
     chart: VecDeque<ChartSample>,
     history: Vec<CleanHistoryEntry>,
     autostart_mode: AutoStartMode,
-    autostart_query_inflight: bool,
+    autostart_seq: u64,
+    autostart_toggle_busy: bool,
+    pending_autostart_event: Arc<Mutex<Option<AutostartAsyncEvent>>>,
 
     last_auto_threshold_clean: Option<Instant>,
     last_auto_interval_clean: Instant,
@@ -187,7 +206,7 @@ struct AppState {
     slider_dirty: bool,
 
     is_cleaning: bool,
-    pending_clean_result: Arc<Mutex<Option<Result<CleanReport, String>>>>,
+    pending_clean_result: Arc<Mutex<Option<PendingCleanOutput>>>,
     banner: Option<(String, bool)>,
 
     mouse_x: f32,
@@ -385,8 +404,12 @@ impl AppState {
 
         std::thread::spawn(move || {
             let result = run_clean(&options, &exclusions, &trig);
+            let updated_history = result
+                .as_ref()
+                .ok()
+                .map(|r| append_history(CleanHistoryEntry::from(r)));
             if let Ok(mut guard) = slot.lock() {
-                *guard = Some(result);
+                *guard = Some((result, updated_history));
             }
             unsafe {
                 PostMessageW(hwnd_raw as HWND, WM_CLEAN_DONE, 0, 0);
@@ -403,7 +426,7 @@ impl AppState {
         let was_threshold_auto = std::mem::replace(&mut self.is_threshold_auto_clean, false);
         let res = self.pending_clean_result.lock().ok().and_then(|mut g| g.take());
         let st = self.t();
-        if let Some(result) = res {
+        if let Some((result, updated_history)) = res {
             match result {
                 Ok(report) => {
                     if was_threshold_auto {
@@ -429,7 +452,9 @@ impl AppState {
                         report.duration_ms
                     );
                     self.stats = report.after.clone();
-                    self.history = append_history(CleanHistoryEntry::from(&report));
+                    if let Some(hist) = updated_history {
+                        self.history = hist;
+                    }
                     self.banner = Some((msg, false));
                     self.update_tray();
                 }
@@ -470,23 +495,141 @@ impl AppState {
         }
     }
 
-    fn refresh_autostart_async(&mut self) {
-        if self.autostart_query_inflight {
-            return;
-        }
-        self.autostart_query_inflight = true;
+    fn run_autostart_reconcile_async(&mut self) {
+        self.autostart_seq = self.autostart_seq.wrapping_add(1);
+        let seq = self.autostart_seq;
         let hwnd_raw = self.hwnd as isize;
+        let slot = Arc::clone(&self.pending_autostart_event);
         std::thread::spawn(move || {
-            let mode = autostart::status();
+            let (mode, notice) = autostart::reconcile_on_startup();
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(AutostartAsyncEvent::Status { seq, mode, notice });
+            }
             unsafe {
-                PostMessageW(
-                    hwnd_raw as HWND,
-                    WM_AUTOSTART_STATUS,
-                    mode.to_u8() as WPARAM,
-                    0,
-                );
+                PostMessageW(hwnd_raw as HWND, WM_AUTOSTART_EVENT, 0, 0);
             }
         });
+    }
+
+    fn refresh_autostart_async(&mut self) {
+        if self.autostart_toggle_busy {
+            return;
+        }
+        self.autostart_seq = self.autostart_seq.wrapping_add(1);
+        let seq = self.autostart_seq;
+        let hwnd_raw = self.hwnd as isize;
+        let slot = Arc::clone(&self.pending_autostart_event);
+        std::thread::spawn(move || {
+            let mode = autostart::status();
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(AutostartAsyncEvent::Status {
+                    seq,
+                    mode,
+                    notice: None,
+                });
+            }
+            unsafe {
+                PostMessageW(hwnd_raw as HWND, WM_AUTOSTART_EVENT, 0, 0);
+            }
+        });
+    }
+
+    fn toggle_autostart_async(&mut self) {
+        if self.autostart_toggle_busy {
+            return;
+        }
+        self.autostart_toggle_busy = true;
+        self.autostart_seq = self.autostart_seq.wrapping_add(1);
+        let seq = self.autostart_seq;
+        let disabling = self.autostart_mode.is_enabled();
+        let hwnd_raw = self.hwnd as isize;
+        let slot = Arc::clone(&self.pending_autostart_event);
+        std::thread::spawn(move || {
+            let result = if disabling {
+                autostart::disable().map(|()| (AutoStartMode::Disabled, true))
+            } else {
+                autostart::enable()
+                    .map(|mode| (mode, autostart::is_current_exe_in_protected_dir()))
+            };
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(AutostartAsyncEvent::Toggled {
+                    seq,
+                    disabling,
+                    result,
+                });
+            }
+            unsafe {
+                PostMessageW(hwnd_raw as HWND, WM_AUTOSTART_EVENT, 0, 0);
+            }
+        });
+    }
+
+    fn on_autostart_event(&mut self) {
+        let ev = self
+            .pending_autostart_event
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let st = self.t();
+        if let Some(event) = ev {
+            match event {
+                AutostartAsyncEvent::Status { seq, mode, notice } => {
+                    if seq == self.autostart_seq {
+                        self.autostart_mode = mode;
+                        if self.banner.is_none() {
+                            if let Some(n) = notice {
+                                let msg = match n {
+                                    StartupMigrationNotice::MigratedUnsafeTaskToRegistry => {
+                                        st.msg_autostart_migrated_reg
+                                    }
+                                    StartupMigrationNotice::LegacyTaskNeedsAdminUpgrade => {
+                                        st.msg_autostart_legacy_upgrade
+                                    }
+                                };
+                                self.banner = Some((msg.to_string(), false));
+                            }
+                        }
+                    }
+                }
+                AutostartAsyncEvent::Toggled {
+                    seq,
+                    disabling,
+                    result,
+                } => {
+                    self.autostart_toggle_busy = false;
+                    if seq == self.autostart_seq {
+                        match result {
+                            Ok((mode, in_protected_dir)) => {
+                                self.autostart_mode = mode;
+                                if disabling {
+                                    self.banner = Some((st.msg_autostart_off.to_string(), false));
+                                } else {
+                                    let detail = if self.is_admin
+                                        && mode == AutoStartMode::RegistryCurrentUser
+                                        && !in_protected_dir
+                                    {
+                                        st.msg_autostart_portable_note
+                                    } else {
+                                        self.autostart_label()
+                                    };
+                                    self.banner = Some((
+                                        format!("{}: {}", st.msg_autostart_on, detail),
+                                        false,
+                                    ));
+                                }
+                            }
+                            Err(e) => {
+                                self.banner = Some((e, true));
+                                self.refresh_autostart_async();
+                            }
+                        }
+                    }
+                }
+            }
+            unsafe {
+                InvalidateRect(self.hwnd, std::ptr::null(), 0);
+            }
+        }
     }
 
     fn on_timer_tick(&mut self) {
@@ -512,11 +655,12 @@ impl AppState {
 
             if !self.is_cleaning {
                 let base_cd = self.config.auto_clean_cooldown_secs;
+                let max_backoff_secs = base_cd.max(3600);
                 let effective_cooldown = if self.threshold_rearmed {
                     Duration::from_secs(base_cd)
                 } else {
                     let mult = 1u64 << self.threshold_backoff_level.min(5);
-                    Duration::from_secs(base_cd.max(60).saturating_mul(mult).min(3600))
+                    Duration::from_secs(base_cd.max(60).saturating_mul(mult).min(max_backoff_secs))
                 };
                 let cd_ready = self
                     .last_auto_threshold_clean
@@ -668,7 +812,6 @@ impl AppState {
 
     fn execute_action(&mut self, action: Action, hit_rect: RectF) {
         let mut save_cfg = false;
-        let st = self.t();
 
         match action {
             Action::SwitchTab(t) => {
@@ -824,35 +967,7 @@ impl AppState {
                 }
             }
             Action::ToggleAutostart => {
-                if self.autostart_mode.is_enabled() {
-                    match autostart::disable() {
-                        Ok(()) => {
-                            self.autostart_mode = AutoStartMode::Disabled;
-                            self.banner = Some((st.msg_autostart_off.to_string(), false));
-                        }
-                        Err(e) => {
-                            self.refresh_autostart_async();
-                            self.banner = Some((e, true));
-                        }
-                    }
-                } else {
-                    match autostart::enable() {
-                        Ok(mode) => {
-                            self.autostart_mode = mode;
-                            let detail = if self.is_admin
-                                && mode == AutoStartMode::RegistryCurrentUser
-                                && !autostart::is_current_exe_in_protected_dir()
-                            {
-                                st.msg_autostart_portable_note
-                            } else {
-                                self.autostart_label()
-                            };
-                            self.banner =
-                                Some((format!("{}: {}", st.msg_autostart_on, detail), false));
-                        }
-                        Err(e) => self.banner = Some((e, true)),
-                    }
-                }
+                self.toggle_autostart_async();
             }
             Action::ToggleCloseToTray => {
                 self.config.minimize_to_tray_on_close = !self.config.minimize_to_tray_on_close;
@@ -2602,7 +2717,9 @@ pub fn launch_gui_with_options(
             chart,
             history: load_history(),
             autostart_mode: autostart::registry_status_fast(),
-            autostart_query_inflight: false,
+            autostart_seq: 0,
+            autostart_toggle_busy: false,
+            pending_autostart_event: Arc::new(Mutex::new(None)),
             last_auto_threshold_clean: None,
             last_auto_interval_clean: Instant::now(),
             threshold_rearmed: true,
@@ -2627,7 +2744,7 @@ pub fn launch_gui_with_options(
         state.update_window_icon();
         state.update_edit_placeholders();
         state.sync_child_controls();
-        state.refresh_autostart_async();
+        state.run_autostart_reconcile_async();
 
         if config.clean_on_startup {
             let trig = tr(config.language).auto_badge;
@@ -2757,10 +2874,15 @@ unsafe extern "system" fn wnd_proc(
             0
         }
 
-        WM_AUTOSTART_STATUS => {
-            state.autostart_query_inflight = false;
-            state.autostart_mode = AutoStartMode::from_u8(wparam as u8);
-            InvalidateRect(hwnd, std::ptr::null(), 0);
+        WM_TRAY_POPUP_CLOSED => {
+            if let Some(ref mut tray) = state.tray {
+                tray.on_popup_closed(lparam as HWND);
+            }
+            0
+        }
+
+        WM_AUTOSTART_EVENT => {
+            state.on_autostart_event();
             0
         }
 

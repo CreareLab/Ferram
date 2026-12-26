@@ -14,13 +14,13 @@ Ferram là công cụ tối ưu bộ nhớ gốc cho Windows x64 và ARM64 viế
 
 ## Tính năng chính
 
-* **Gọn nhẹ tối đa**: File thực thi độc lập dưới 1 MB, tiêu tốn khoảng 4.6 MB khi mở giao diện và khoảng 0.23 MB lúc chạy nền dưới System Tray với mức CPU chờ bằng 0%.
-* **Hỗ trợ Windows x64 và ARM64**: Mã nguồn Rust chuẩn 64 bit không phụ thuộc kiến trúc x86, sẵn sàng biên dịch native cho cả máy tính x64 lẫn Windows trên ARM64.
-* **Hỗ trợ sâu Windows Memory API**: Thu hồi Working Sets của tiến trình theo danh sách loại trừ, dọn Standby List toàn bộ hoặc ưu tiên thấp, ghi Modified Page List ra đĩa, giải phóng System File Cache, gộp trang bộ nhớ trùng lặp trên Windows 10 và 11 cùng bộ đệm Registry.
-* **Giao diện Windows 11 gốc**: Hai chế độ Sáng và Tối đồng bộ thanh tiêu đề và bo góc của Windows 11, hiển thị chữ sắc nét bằng DirectWrite, logo hình học thiết kế riêng, bộ icon vector Hugeicons, khóa chạy một tiến trình duy nhất và menu chuột phải nổi đồng bộ dưới khay hệ thống.
-* **Đa ngôn ngữ có sẵn**: Chuyển đổi tức thì giữa Tiếng Việt, Tiếng Anh, Tiếng Trung và Tiếng Nga cho cả giao diện, khay hệ thống và dòng lệnh CLI.
-* **Tự động hóa và khởi động cùng máy**: Tự dọn RAM khi mức sử dụng vượt ngưỡng phần trăm cài đặt kèm khoảng giãn cách tối thiểu giữa hai lần dọn, hoặc dọn định kỳ theo phút. Hỗ trợ tự khởi động bằng Task Scheduler quyền quản trị không hiện hộp thoại UAC hoặc qua Registry người dùng.
-* **Hỗ trợ cả giao diện và dòng lệnh**: Gồm `ferram.exe` cho màn hình chính và khay hệ thống, đi kèm `ferram-cli.exe` phục vụ viết kịch bản tự động, xuất JSON, xem tiến trình ngốn RAM và giám sát nền.
+- **Gọn nhẹ tối đa**: File thực thi độc lập dưới 1 MB, tiêu tốn khoảng 4.6 MB khi mở giao diện và khoảng 0.23 MB lúc chạy nền dưới System Tray với mức CPU chờ bằng 0%.
+- **Hỗ trợ Windows x64 và ARM64**: Mã nguồn Rust chuẩn 64 bit không phụ thuộc kiến trúc x86, sẵn sàng biên dịch native cho cả máy tính x64 lẫn Windows trên ARM64.
+- **Hỗ trợ sâu Windows Memory API**: Thu hồi Working Sets của tiến trình theo danh sách loại trừ, dọn Standby List toàn bộ hoặc ưu tiên thấp, ghi Modified Page List ra đĩa, giải phóng System File Cache, gộp trang bộ nhớ trùng lặp trên Windows 10 và 11 cùng bộ đệm Registry.
+- **Giao diện Windows 11 gốc**: Hai chế độ Sáng và Tối đồng bộ thanh tiêu đề và bo góc của Windows 11, hiển thị chữ sắc nét bằng DirectWrite, logo hình học thiết kế riêng, bộ icon vector Hugeicons, khóa chạy một tiến trình duy nhất và menu chuột phải nổi đồng bộ dưới khay hệ thống.
+- **Đa ngôn ngữ có sẵn**: Chuyển đổi tức thì giữa Tiếng Việt, Tiếng Anh, Tiếng Trung và Tiếng Nga cho cả giao diện, khay hệ thống và dòng lệnh CLI.
+- **Tự động hóa và khởi động cùng máy**: Tự dọn RAM khi mức sử dụng vượt ngưỡng phần trăm cài đặt (có cơ chế chống dọn lặp hại SSD) hoặc dọn định kỳ theo phút. Hỗ trợ tự khởi động bằng Task Scheduler quyền quản trị không hiện UAC (khi đặt trong thư mục bảo vệ như `Program Files`) hoặc qua Registry người dùng.
+- **Hỗ trợ cả giao diện và dòng lệnh**: Gồm `ferram.exe` cho màn hình chính và khay hệ thống, đi kèm `ferram-cli.exe` phục vụ viết kịch bản tự động, xuất JSON, xem tiến trình ngốn RAM và giám sát nền.
 
 ## Biên dịch từ mã nguồn
 
@@ -39,8 +39,8 @@ cargo build --release --target aarch64-pc-windows-msvc
 
 Các file thực thi sau khi biên dịch nằm tại `target\release\` hoặc `target\aarch64-pc-windows-msvc\release\`:
 
-* `ferram.exe` dùng cho giao diện đồ họa và khay hệ thống
-* `ferram-cli.exe` dùng cho dòng lệnh PowerShell hoặc CMD
+- `ferram.exe` dùng cho giao diện đồ họa và khay hệ thống
+- `ferram-cli.exe` dùng cho dòng lệnh PowerShell hoặc CMD
 
 ## Cách sử dụng
 
@@ -69,6 +69,10 @@ Các file thực thi sau khi biên dịch nằm tại `target\release\` hoặc `
 .\target\release\ferram-cli.exe clean --preset balanced
 .\target\release\ferram-cli.exe clean --preset deep
 
+# Chọn riêng từng mục dọn bộ nhớ (bao gồm cờ --kernel-ws toàn cục)
+.\target\release\ferram-cli.exe clean --working-sets --standby-low
+.\target\release\ferram-cli.exe clean --working-sets --kernel-ws --standby --cache
+
 # Xem nhóm ứng dụng tiêu thụ nhiều RAM nhất
 .\target\release\ferram-cli.exe top --group --limit 10
 
@@ -85,11 +89,11 @@ Các file thực thi sau khi biên dịch nằm tại `target\release\` hoặc `
 
 ## Các chế độ tối ưu
 
-| Chế độ | Phạm vi dọn | Phù hợp khi |
-| :--- | :--- | :--- |
-| **Nhẹ nhàng** | Working Sets tiến trình, Standby ưu tiên thấp và gộp trang nhớ | Dùng hằng ngày, giữ ứng dụng phản hồi mượt mà không bị khựng |
-| **Cân bằng** | Working Sets, Kernel Working Sets, Standby List, File Cache, gộp trang nhớ và Registry Cache | Nhu cầu tối ưu tổng quát khuyên dùng |
-| **Chuyên sâu** | Toàn bộ mục Cân bằng kết hợp ghi Modified Page List | Cần thu hồi RAM tối đa trước khi chạy tác vụ nặng hoặc chơi game |
+| Chế độ         | Phạm vi dọn                                                                                                     | Phù hợp khi                                                      |
+| :------------- | :-------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------- |
+| **Nhẹ nhàng**  | Working Sets tiến trình (theo danh sách loại trừ) và Standby ưu tiên thấp                                       | Dùng hằng ngày, nhẹ CPU và không gây khựng ứng dụng              |
+| **Cân bằng**   | Working Sets tiến trình (theo danh sách loại trừ), Standby List, File Cache, gộp trang nhớ và Registry Cache    | Nhu cầu tối ưu tổng quát khuyên dùng                             |
+| **Chuyên sâu** | Toàn bộ mục Cân bằng kết hợp ghi Modified Page List và Kernel Working Sets toàn cục (bỏ qua danh sách loại trừ) | Cần thu hồi RAM tối đa trước khi chạy tác vụ nặng hoặc chơi game |
 
 ## Cấu hình
 

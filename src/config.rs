@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -242,26 +242,76 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
 }
 
-fn with_history_lock<T>(f: impl FnOnce() -> T) -> T {
+fn with_history_lock<T>(on_locked: impl FnOnce() -> T, on_failed: impl FnOnce() -> T) -> T {
     #[cfg(target_os = "windows")]
-    unsafe {
-        use crate::memory::winapi::to_wide_null;
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::{
-            CreateMutexW, ReleaseMutex, WaitForSingleObject,
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            LockFileEx, UnlockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+        };
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+
+        let lock_path = config_dir().join(".history.lock");
+        if let Some(parent) = lock_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let Ok(lock_file) = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+        else {
+            return on_failed();
         };
 
-        let name = to_wide_null("Local\\FerramHistoryMutex");
-        let mutex = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-        if !mutex.is_null() {
-            let _ = WaitForSingleObject(mutex, 2_000);
-            let out = f();
-            let _ = ReleaseMutex(mutex);
-            CloseHandle(mutex);
-            return out;
+        let handle = lock_file.as_raw_handle();
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let mut acquired = false;
+        for attempt in 0..60 {
+            let ok = unsafe {
+                LockFileEx(
+                    handle,
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    1,
+                    0,
+                    &mut overlapped,
+                )
+            };
+            if ok != 0 {
+                acquired = true;
+                break;
+            }
+            if attempt < 59 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
         }
+
+        if !acquired {
+            return on_failed();
+        }
+
+        struct UnlockGuard {
+            handle: *mut std::ffi::c_void,
+        }
+        impl Drop for UnlockGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let mut ov: OVERLAPPED = std::mem::zeroed();
+                    let _ = UnlockFileEx(self.handle, 0, 1, 0, &mut ov);
+                }
+            }
+        }
+        let _guard = UnlockGuard { handle };
+        on_locked()
     }
-    f()
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = on_failed;
+        on_locked()
+    }
 }
 
 impl AppConfig {
@@ -375,23 +425,35 @@ pub fn load_history() -> Vec<CleanHistoryEntry> {
 }
 
 pub fn append_history(entry: CleanHistoryEntry) -> Vec<CleanHistoryEntry> {
-    with_history_lock(|| {
-        let mut entries = load_history();
-        entries.insert(0, entry);
-        entries.truncate(100);
-        let path = history_path();
-        if let Ok(json) = serde_json::to_string_pretty(&entries) {
-            let _ = atomic_write(&path, json.as_bytes());
-        }
-        entries
-    })
+    let fallback_entry = entry.clone();
+    with_history_lock(
+        || {
+            let mut entries = load_history();
+            entries.insert(0, entry);
+            entries.truncate(100);
+            let path = history_path();
+            if let Ok(json) = serde_json::to_string_pretty(&entries) {
+                let _ = atomic_write(&path, json.as_bytes());
+            }
+            entries
+        },
+        || {
+            let mut entries = load_history();
+            entries.insert(0, fallback_entry);
+            entries.truncate(100);
+            entries
+        },
+    )
 }
 
 pub fn clear_history() {
-    with_history_lock(|| {
-        let path = history_path();
-        let _ = atomic_write(&path, b"[]");
-    });
+    with_history_lock(
+        || {
+            let path = history_path();
+            let _ = atomic_write(&path, b"[]");
+        },
+        || {},
+    );
 }
 
 #[cfg(test)]

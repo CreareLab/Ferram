@@ -19,7 +19,7 @@ Ferram is a native Windows memory cleaner written in Rust for both x64 and ARM64
 * **Deep Windows Memory API support**: Trims process working sets while respecting exclusions, purges full or low priority standby lists, flushes the modified page list, clears the system file cache, combines duplicate physical pages on Windows 10 and 11, and reconciles registry cache.
 * **Native Windows 11 interface**: Clean light and dark themes synced with DWM titlebars and rounded corners, crisp DirectWrite typography, a custom geometric logo, vector Hugeicons, single instance window activation, and a matching popup menu in the system tray.
 * **Built in localization**: Instant switching between English, Vietnamese, Simplified Chinese, and Russian across the interface, tray menu, and CLI output.
-* **Automation and startup**: Automatically optimizes memory when usage passes a set percentage threshold with a minimum cooldown gap between runs, or on a recurring schedule. Supports starting with Windows via elevated Task Scheduler or the user registry Run key.
+* **Automation and startup**: Automatically optimizes memory when usage passes a set percentage threshold with hysteresis and cooldown backoff, or on a recurring schedule. Supports starting with Windows via an elevated Task Scheduler entry (when installed in a protected folder such as `Program Files`) or the user registry Run key.
 * **Desktop GUI and CLI**: Includes `ferram.exe` for desktop and tray use, alongside `ferram-cli.exe` for scripting, JSON output, process inspection, targeted trimming, and headless monitoring.
 
 ## Build from source
@@ -69,6 +69,10 @@ Standard user privileges allow reading memory metrics and trimming user processe
 .\target\release\ferram-cli.exe clean --preset balanced
 .\target\release\ferram-cli.exe clean --preset deep
 
+# Run custom memory targets explicitly (including global --kernel-ws)
+.\target\release\ferram-cli.exe clean --working-sets --standby-low
+.\target\release\ferram-cli.exe clean --working-sets --kernel-ws --standby --cache
+
 # List top memory consuming apps grouped by executable name
 .\target\release\ferram-cli.exe top --group --limit 10
 
@@ -87,9 +91,9 @@ Standard user privileges allow reading memory metrics and trimming user processe
 
 | Mode | What it cleans | Recommended use |
 | :--- | :--- | :--- |
-| **Gentle** | Process working sets, low priority standby list, and page combining | Smooth daily multitasking without reloading active app caches |
-| **Balanced** | Working sets, kernel working sets, standby list, file cache, page combining, and registry cache | General everyday memory recovery |
-| **Deep** | Everything in Balanced plus flushing the modified page list | Reclaiming maximum RAM before heavy workloads or games |
+| **Gentle** | Process working sets (respecting exclusions) and low-priority standby list | Smooth daily multitasking with minimal CPU and zero app stutter |
+| **Balanced** | Process working sets (respecting exclusions), standby list, system file cache, duplicate page combining, and registry cache | General everyday memory recovery (Recommended) |
+| **Deep** | Everything in Balanced plus flushing the modified page list and global kernel working sets (ignores process exclusions) | Reclaiming maximum RAM before heavy workloads or games |
 
 ## Configuration
 
