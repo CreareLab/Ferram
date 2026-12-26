@@ -1,0 +1,29 @@
+# Rust build outputs & release artifacts
+/target/
+target/
+**/*.rs.bk
+*.pdb
+*.exe
+*.dll
+*.lib
+*.exp
+*.rlib
+
+# Local runtime state & logs
+config.json
+history.json
+*.log
+*.tmp
+*.bak
+
+# IDE & editor files
+.vscode/
+.idea/
+.vs/
+*.swp
+*.swo
+
+# OS generated files
+.DS_Store
+Thumbs.db
+desktop.ini
