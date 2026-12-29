@@ -29,15 +29,17 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
     DispatchMessageW, FindWindowW, GetClientRect, GetMessageW, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW, MoveWindow, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL, GWLP_USERDATA, HICON, ICON_BIG, ICON_SMALL,
-    IDC_ARROW, IDC_HAND, MINMAXINFO, MSG, MSGFLT_ALLOW, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
-    SW_RESTORE, SW_SHOW, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETICON,
-    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+    GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, KillTimer, LoadCursorW,
+    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
+    SetCoalescableTimer, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
+    ES_AUTOHSCROLL, GWLP_USERDATA, HCURSOR, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
+    MINMAXINFO, MSG, MSGFLT_ALLOW, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
+    SW_RESTORE, SW_SHOW, TIMERV_DEFAULT_COALESCING, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
 };
 
 use crate::autostart::{self, AutoStartMode, StartupMigrationNotice};
@@ -56,7 +58,7 @@ use crate::gui::tray::{
     NativeTray, TrayAction, WM_TRAYICON, WM_TRAY_ACTION, WM_TRAY_POPUP_CLOSED,
 };
 use crate::i18n::{self, tr, Language, Strings};
-use crate::memory::cleaner::{run_clean, CleanOptions, CleanReport};
+use crate::memory::cleaner::{run_clean_ext, CleanOptions, CleanReport};
 use crate::memory::stats::MemoryStats;
 use crate::memory::winapi::{is_elevated, relaunch_as_admin, to_wide_null};
 use crate::memory::{format_bytes, format_bytes_signed};
@@ -166,6 +168,14 @@ struct ChartSample {
     time_label: String,
 }
 
+struct HeroBgCache {
+    surface: IDWriteBitmapRenderTarget,
+    w: i32,
+    h: i32,
+    dark_mode: bool,
+    dpi: u32,
+}
+
 struct AppState {
     hwnd: HWND,
     dpi: u32,
@@ -174,10 +184,14 @@ struct AppState {
     engine: Rc<RenderEngine>,
     fonts: FontSet,
     edit_bg_brush: HBRUSH,
+    cursor_arrow: HCURSOR,
+    cursor_hand: HCURSOR,
 
     surface: Option<IDWriteBitmapRenderTarget>,
+    hero_bg_cache: Option<HeroBgCache>,
     buf_w: i32,
     buf_h: i32,
+    is_background_mode: bool,
 
     excl_edit: HWND,
 
@@ -213,6 +227,7 @@ struct AppState {
     mouse_y: f32,
     tracking_mouse: bool,
     hovered_idx: Option<usize>,
+    hovered_chart_idx: Option<usize>,
     dragging_slider: Option<(SliderKind, RectF)>,
     chart_plot_rect: Option<RectF>,
     hits: Vec<HitRegion>,
@@ -266,8 +281,35 @@ impl AppState {
 
     fn destroy_backbuffer(&mut self) {
         self.surface = None;
+        self.hero_bg_cache = None;
         self.buf_w = 0;
         self.buf_h = 0;
+    }
+
+    fn configure_refresh_timer(&mut self, background: bool) {
+        self.is_background_mode = background;
+        let base_ms = self
+            .config
+            .refresh_interval_ms
+            .clamp(REFRESH_MIN_MS, REFRESH_MAX_MS) as u32;
+        let (interval, tolerance) = if background {
+            (base_ms.max(3_000), 1_000)
+        } else {
+            (base_ms, TIMERV_DEFAULT_COALESCING)
+        };
+        unsafe {
+            SetCoalescableTimer(self.hwnd, TIMER_REFRESH, interval, None, tolerance);
+        }
+    }
+
+    fn compute_hovered_chart_idx(&self) -> Option<usize> {
+        let plot = self.chart_plot_rect?;
+        let n = self.chart.len();
+        if n < 2 || plot.w <= 1.0 || !plot.contains(self.mouse_x, self.mouse_y) {
+            return None;
+        }
+        let frac = ((self.mouse_x - plot.x) / plot.w).clamp(0.0, 1.0);
+        Some(((frac * (n - 1) as f32).round() as usize).min(n - 1))
     }
 
     fn ensure_backbuffer(&mut self, screen_dc: HDC) -> bool {
@@ -348,6 +390,7 @@ impl AppState {
             ShowWindow(self.hwnd, SW_HIDE);
         }
         self.destroy_backbuffer();
+        self.configure_refresh_timer(true);
         unsafe {
             let _ = EmptyWorkingSet(GetCurrentProcess());
         }
@@ -382,6 +425,20 @@ impl AppState {
     }
 
     fn show_from_tray(&mut self) {
+        self.configure_refresh_timer(false);
+        if let Ok(stats) = MemoryStats::collect() {
+            let now_label = chrono::Local::now().format("%H:%M:%S").to_string();
+            self.chart.push_back(ChartSample {
+                percent: stats.physical_percent,
+                used_bytes: stats.physical_used,
+                time_label: now_label,
+            });
+            while self.chart.len() > MAX_CHART_POINTS {
+                self.chart.pop_front();
+            }
+            self.stats = stats;
+            self.update_tray();
+        }
         unsafe {
             ShowWindow(self.hwnd, SW_RESTORE);
             SetForegroundWindow(self.hwnd);
@@ -389,7 +446,13 @@ impl AppState {
         }
     }
 
-    fn start_clean(&mut self, options: CleanOptions, trigger: &str, is_threshold_auto: bool) {
+    fn start_clean(
+        &mut self,
+        options: CleanOptions,
+        trigger: &str,
+        is_threshold_auto: bool,
+        protect_foreground: bool,
+    ) {
         if self.is_cleaning {
             return;
         }
@@ -403,7 +466,7 @@ impl AppState {
         let slot = Arc::clone(&self.pending_clean_result);
 
         std::thread::spawn(move || {
-            let result = run_clean(&options, &exclusions, &trig);
+            let result = run_clean_ext(&options, &exclusions, &trig, protect_foreground);
             let updated_history = result
                 .as_ref()
                 .ok()
@@ -634,14 +697,19 @@ impl AppState {
 
     fn on_timer_tick(&mut self) {
         if let Ok(stats) = MemoryStats::collect() {
-            let now_label = chrono::Local::now().format("%H:%M:%S").to_string();
-            self.chart.push_back(ChartSample {
-                percent: stats.physical_percent,
-                used_bytes: stats.physical_used,
-                time_label: now_label,
-            });
-            while self.chart.len() > MAX_CHART_POINTS {
-                self.chart.pop_front();
+            let window_active = !self.is_background_mode
+                && unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 };
+
+            if window_active {
+                let now_label = chrono::Local::now().format("%H:%M:%S").to_string();
+                self.chart.push_back(ChartSample {
+                    percent: stats.physical_percent,
+                    used_bytes: stats.physical_used,
+                    time_label: now_label,
+                });
+                while self.chart.len() > MAX_CHART_POINTS {
+                    self.chart.pop_front();
+                }
             }
             self.stats = stats;
             self.update_tray();
@@ -678,7 +746,7 @@ impl AppState {
                         self.t().auto_badge,
                         self.config.auto_clean_threshold_percent
                     );
-                    self.start_clean(opts, &reason, true);
+                    self.start_clean(opts, &reason, true, true);
                 } else if self.config.auto_clean_interval_enabled
                     && self.last_auto_interval_clean.elapsed()
                         >= Duration::from_secs(
@@ -693,12 +761,14 @@ impl AppState {
                         self.config.auto_clean_interval_mins,
                         self.t().unit_min
                     );
-                    self.start_clean(opts, &reason, false);
+                    self.start_clean(opts, &reason, false, true);
                 }
             }
 
-            unsafe {
-                InvalidateRect(self.hwnd, std::ptr::null(), 0);
+            if window_active {
+                unsafe {
+                    InvalidateRect(self.hwnd, std::ptr::null(), 0);
+                }
             }
         }
     }
@@ -731,7 +801,7 @@ impl AppState {
             TrayAction::ShowWindow => self.show_from_tray(),
             TrayAction::CleanNow => {
                 let opts = self.config.clean_options.clone();
-                self.start_clean(opts, strings.tray_trigger, false);
+                self.start_clean(opts, strings.tray_trigger, false, false);
             }
             TrayAction::Quit => {
                 self.allow_close = true;
@@ -816,6 +886,7 @@ impl AppState {
         match action {
             Action::SwitchTab(t) => {
                 self.tab = t;
+                self.hovered_chart_idx = None;
                 if t == Tab::Settings {
                     self.refresh_autostart_async();
                 }
@@ -891,7 +962,7 @@ impl AppState {
             Action::CleanNow => {
                 let opts = self.config.clean_options.clone();
                 let mode = self.active_mode_name();
-                self.start_clean(opts, mode, false);
+                self.start_clean(opts, mode, false, false);
             }
             Action::ApplyPreset(kind) => {
                 self.config.clean_options = match kind {
@@ -1056,7 +1127,8 @@ impl AppState {
             Tab::Settings => self.draw_settings(&canvas, &p, content_rect),
         }
 
-        if let Some((ref msg, is_err)) = self.banner.clone() {
+        let mut dismiss_banner_rect = None;
+        if let Some((ref msg, is_err)) = self.banner {
             let br = RectF::new(0.0, h - banner_h, w, banner_h);
             canvas.fill_rect(br, if is_err { p.error_soft } else { p.elevated });
             canvas.draw_line(
@@ -1099,6 +1171,9 @@ impl AppState {
                 13.0 * s,
                 p.mute,
             );
+            dismiss_banner_rect = Some(close_r);
+        }
+        if let Some(close_r) = dismiss_banner_rect {
             self.hits.push(HitRegion {
                 rect: close_r,
                 action: Action::DismissBanner,
@@ -1284,53 +1359,45 @@ impl AppState {
 
         let hero_h = 148.0 * s;
         let hero_r = RectF::new(x, y, w, hero_h);
-        c.fill_round_rect(
-            RectF::new(hero_r.x, hero_r.y + 1.5 * s, hero_r.w, hero_r.h),
-            16.0 * s,
-            p.shadow_whisper,
-        );
-        c.fill_round_rect(hero_r, 16.0 * s, p.elevated);
+        let bx = (hero_r.x - 1.0).floor().max(0.0) as i32;
+        let by = (hero_r.y - 1.0).floor().max(0.0) as i32;
+        let bw = ((hero_r.right() + 1.0).ceil() as i32 - bx).max(1);
+        let bh = ((hero_r.bottom() + 2.5 * s).ceil() as i32 - by).max(1);
 
-        let clipped = c.push_round_clip(hero_r, 16.0 * s);
-        let a_hi: u8 = if p.dark { 32 } else { 26 };
-        let a_lo: u8 = if p.dark { 22 } else { 18 };
-        c.fill_radial_bloom(
-            hero_r.right() - 240.0 * s,
-            hero_r.y + 14.0 * s,
-            210.0 * s,
-            130.0 * s,
-            p.mesh_cyan.with_alpha(a_lo),
-        );
-        c.fill_radial_bloom(
-            hero_r.right() - 140.0 * s,
-            hero_r.y + 34.0 * s,
-            200.0 * s,
-            135.0 * s,
-            p.mesh_blue.with_alpha(a_hi),
-        );
-        c.fill_radial_bloom(
-            hero_r.right() - 72.0 * s,
-            hero_r.y + 58.0 * s,
-            170.0 * s,
-            125.0 * s,
-            p.mesh_violet.with_alpha(a_lo),
-        );
-        c.fill_radial_bloom(
-            hero_r.right() - 22.0 * s,
-            hero_r.y + 82.0 * s,
-            145.0 * s,
-            115.0 * s,
-            p.mesh_pink.with_alpha(a_lo),
-        );
-        c.fill_radial_bloom(
-            hero_r.right() - 14.0 * s,
-            hero_r.bottom() - 14.0 * s,
-            135.0 * s,
-            95.0 * s,
-            p.mesh_amber.with_alpha(a_lo),
-        );
-        c.pop_round_clip(clipped);
-        c.stroke_round_rect(hero_r, 16.0 * s, p.hairline, 1.0);
+        let cache_valid = self
+            .hero_bg_cache
+            .as_ref()
+            .map(|hc| hc.w == bw && hc.h == bh && hc.dark_mode == p.dark && hc.dpi == self.dpi)
+            .unwrap_or(false);
+
+        if !cache_valid {
+            self.hero_bg_cache = self.engine.create_surface(c.hdc(), bw, bh).map(|surface| {
+                let local_r = RectF::new(
+                    hero_r.x - bx as f32,
+                    hero_r.y - by as f32,
+                    hero_r.w,
+                    hero_r.h,
+                );
+                {
+                    let hc = Canvas::new(&self.engine, &surface);
+                    hc.fill_rect(RectF::new(0.0, 0.0, bw as f32, bh as f32), p.canvas);
+                    draw_hero_card_background(&hc, p, local_r, s);
+                }
+                HeroBgCache {
+                    surface,
+                    w: bw,
+                    h: bh,
+                    dark_mode: p.dark,
+                    dpi: self.dpi,
+                }
+            });
+        }
+
+        if let Some(ref hc) = self.hero_bg_cache {
+            c.blit_surface(bx, by, bw, bh, &hc.surface);
+        } else {
+            draw_hero_card_background(c, p, hero_r, s);
+        }
 
         let hx = hero_r.x + 24.0 * s;
         let stat_col = telemetry_status_color(self.stats.physical_percent, p);
@@ -2026,8 +2093,8 @@ impl AppState {
 
         let mut px = c2.x + 18.0 * s;
         let mut py = inp_y + inp_h + 14.0 * s;
-        let excl_clone = self.config.exclusions.clone();
-        for name in excl_clone {
+        for idx in 0..self.config.exclusions.len() {
+            let name = &self.config.exclusions[idx];
             let tag_w = ((name.len() as f32) * 7.2 + 34.0).clamp(76.0, 190.0) * s;
             let tag_h = 26.0 * s;
             if px + tag_w > c2.right() - 18.0 * s {
@@ -2043,7 +2110,7 @@ impl AppState {
             );
             c.stroke_round_rect(tr, 13.0 * s, if hov { p.error } else { p.hairline }, 1.0);
             c.draw_text(
-                &name,
+                name,
                 RectF::new(tr.x + 10.0 * s, tr.y, tr.w - 28.0 * s, tr.h),
                 &self.fonts.body_sm,
                 if hov { p.error } else { p.ink },
@@ -2059,7 +2126,7 @@ impl AppState {
             );
             self.hits.push(HitRegion {
                 rect: tr,
-                action: Action::RemoveExclusion(name),
+                action: Action::RemoveExclusion(name.clone()),
             });
             px += tag_w + 8.0 * s;
         }
@@ -2521,6 +2588,56 @@ impl AppState {
     }
 }
 
+fn draw_hero_card_background(c: &Canvas<'_>, p: &Palette, hero_r: RectF, s: f32) {
+    c.fill_round_rect(
+        RectF::new(hero_r.x, hero_r.y + 1.5 * s, hero_r.w, hero_r.h),
+        16.0 * s,
+        p.shadow_whisper,
+    );
+    c.fill_round_rect(hero_r, 16.0 * s, p.elevated);
+
+    let clipped = c.push_round_clip(hero_r, 16.0 * s);
+    let a_hi: u8 = if p.dark { 32 } else { 26 };
+    let a_lo: u8 = if p.dark { 22 } else { 18 };
+    c.fill_radial_bloom(
+        hero_r.right() - 240.0 * s,
+        hero_r.y + 14.0 * s,
+        210.0 * s,
+        130.0 * s,
+        p.mesh_cyan.with_alpha(a_lo),
+    );
+    c.fill_radial_bloom(
+        hero_r.right() - 140.0 * s,
+        hero_r.y + 34.0 * s,
+        200.0 * s,
+        135.0 * s,
+        p.mesh_blue.with_alpha(a_hi),
+    );
+    c.fill_radial_bloom(
+        hero_r.right() - 72.0 * s,
+        hero_r.y + 58.0 * s,
+        170.0 * s,
+        125.0 * s,
+        p.mesh_violet.with_alpha(a_lo),
+    );
+    c.fill_radial_bloom(
+        hero_r.right() - 22.0 * s,
+        hero_r.y + 82.0 * s,
+        145.0 * s,
+        115.0 * s,
+        p.mesh_pink.with_alpha(a_lo),
+    );
+    c.fill_radial_bloom(
+        hero_r.right() - 14.0 * s,
+        hero_r.bottom() - 14.0 * s,
+        135.0 * s,
+        95.0 * s,
+        p.mesh_amber.with_alpha(a_lo),
+    );
+    c.pop_round_clip(clipped);
+    c.stroke_round_rect(hero_r, 16.0 * s, p.hairline, 1.0);
+}
+
 fn draw_geist_switch(c: &Canvas<'_>, p: &Palette, r: RectF, checked: bool, s: f32) {
     let rad = r.h * 0.5;
     c.fill_round_rect(r, rad, if checked { p.link } else { p.hairline_soft });
@@ -2701,9 +2818,13 @@ pub fn launch_gui_with_options(
             engine,
             fonts,
             edit_bg_brush: CreateSolidBrush(p.elevated.colorref()),
+            cursor_arrow: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            cursor_hand: LoadCursorW(std::ptr::null_mut(), IDC_HAND),
             surface: None,
+            hero_bg_cache: None,
             buf_w: 0,
             buf_h: 0,
+            is_background_mode: start_hidden,
             excl_edit,
             tray: Some(tray),
             window_icon,
@@ -2733,6 +2854,7 @@ pub fn launch_gui_with_options(
             mouse_y: -1.0,
             tracking_mouse: false,
             hovered_idx: None,
+            hovered_chart_idx: None,
             dragging_slider: None,
             chart_plot_rect: None,
             hits: Vec::new(),
@@ -2748,24 +2870,16 @@ pub fn launch_gui_with_options(
 
         if config.clean_on_startup {
             let trig = tr(config.language).auto_badge;
-            state.start_clean(config.clean_options.clone(), trig, false);
+            state.start_clean(config.clean_options.clone(), trig, false, false);
         }
 
         let state_ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
 
-        SetTimer(
-            hwnd,
-            TIMER_REFRESH,
-            config
-                .refresh_interval_ms
-                .clamp(REFRESH_MIN_MS, REFRESH_MAX_MS) as u32,
-            None,
-        );
-
         if start_hidden {
             (*state_ptr).hide_to_tray();
         } else {
+            (*state_ptr).configure_refresh_timer(false);
             ShowWindow(hwnd, SW_SHOW);
         }
 
@@ -2841,6 +2955,16 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_SIZE => {
+            if wparam == SIZE_MINIMIZED as usize {
+                state.destroy_backbuffer();
+                if !state.is_background_mode {
+                    state.configure_refresh_timer(true);
+                }
+                return 0;
+            }
+            if state.is_background_mode && IsWindowVisible(hwnd) != 0 {
+                state.configure_refresh_timer(false);
+            }
             state.width = (lparam & 0xFFFF) as i16 as i32;
             state.height = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -2929,13 +3053,11 @@ unsafe extern "system" fn wnd_proc(
                 .hits
                 .iter()
                 .position(|hr| hr.rect.contains(state.mouse_x, state.mouse_y));
-            let in_chart = state
-                .chart_plot_rect
-                .map(|r| r.contains(state.mouse_x, state.mouse_y))
-                .unwrap_or(false);
+            let new_chart_idx = state.compute_hovered_chart_idx();
 
-            if new_hover != state.hovered_idx || in_chart {
+            if new_hover != state.hovered_idx || new_chart_idx != state.hovered_chart_idx {
                 state.hovered_idx = new_hover;
+                state.hovered_chart_idx = new_chart_idx;
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
             0
@@ -2946,18 +3068,19 @@ unsafe extern "system" fn wnd_proc(
             state.mouse_x = -1.0;
             state.mouse_y = -1.0;
             state.hovered_idx = None;
+            state.hovered_chart_idx = None;
             InvalidateRect(hwnd, std::ptr::null(), 0);
             0
         }
 
         WM_SETCURSOR => {
             if (lparam & 0xFFFF) as u32 == 1 {
-                let cursor_id = if state.hovered_idx.is_some() || state.dragging_slider.is_some() {
-                    IDC_HAND
+                let cursor = if state.hovered_idx.is_some() || state.dragging_slider.is_some() {
+                    state.cursor_hand
                 } else {
-                    IDC_ARROW
+                    state.cursor_arrow
                 };
-                SetCursor(LoadCursorW(std::ptr::null_mut(), cursor_id));
+                SetCursor(cursor);
                 return 1;
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)

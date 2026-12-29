@@ -92,8 +92,8 @@ Các file thực thi sau khi biên dịch nằm tại `target\release\` hoặc `
 | Chế độ         | Phạm vi dọn                                                                                                     | Phù hợp khi                                                      |
 | :------------- | :-------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------- |
 | **Nhẹ nhàng**  | Working Sets tiến trình (theo danh sách loại trừ) và Standby ưu tiên thấp                                       | Dùng hằng ngày, nhẹ CPU và không gây khựng ứng dụng              |
-| **Cân bằng**   | Working Sets tiến trình (theo danh sách loại trừ), Standby List, File Cache, gộp trang nhớ và Registry Cache    | Nhu cầu tối ưu tổng quát khuyên dùng                             |
-| **Chuyên sâu** | Toàn bộ mục Cân bằng kết hợp ghi Modified Page List và Kernel Working Sets toàn cục (bỏ qua danh sách loại trừ) | Cần thu hồi RAM tối đa trước khi chạy tác vụ nặng hoặc chơi game |
+| **Cân bằng**   | Working Sets tiến trình (theo danh sách loại trừ), Standby ưu tiên thấp, File Cache và Registry Cache                                      | Nhu cầu tối ưu hằng ngày mượt mà, không gây khựng ổ đĩa (khuyên dùng) |
+| **Chuyên sâu** | Toàn bộ mục Cân bằng kết hợp dọn Standby toàn bộ, gộp trang nhớ, ghi Modified Page List và Kernel Working Sets toàn cục (bỏ qua loại trừ) | Cần thu hồi RAM tối đa trước khi chạy tác vụ nặng hoặc chơi game      |
 
 ## Cấu hình
 

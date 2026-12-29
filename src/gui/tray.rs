@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::rc::Rc;
 
-use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
+use windows::Win32::Graphics::DirectWrite::{IDWriteBitmapRenderTarget, IDWriteTextFormat};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
@@ -25,10 +25,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsWindow,
     KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, CS_DROPSHADOW, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HICON, ICONINFO, IDC_ARROW, IDC_HAND, MSGFLT_ALLOW, SW_SHOW,
-    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    CS_VREDRAW, GWLP_USERDATA, HCURSOR, HICON, ICONINFO, IDC_ARROW, IDC_HAND, MSGFLT_ALLOW,
+    SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::gui::icons::{draw_hugeicon, HugeIcon};
@@ -75,6 +75,7 @@ pub(crate) struct NativeTray {
     hwnd: HWND,
     hicon: HICON,
     last_percent_int: i32,
+    last_tooltip: String,
     added: bool,
     taskbar_created_msg: u32,
     popup_hwnd: HWND,
@@ -95,6 +96,7 @@ impl NativeTray {
             hwnd,
             hicon,
             last_percent_int: pct_int,
+            last_tooltip: String::new(),
             added: false,
             taskbar_created_msg,
             popup_hwnd: std::ptr::null_mut(),
@@ -126,10 +128,15 @@ impl NativeTray {
                 self.added = Shell_NotifyIconW(NIM_MODIFY, &nid) != 0;
             }
         }
+        if self.added {
+            self.last_tooltip.clear();
+            self.last_tooltip.push_str(tooltip);
+        }
     }
 
     pub fn readd(&mut self, tooltip: &str) {
         self.added = false;
+        self.last_tooltip.clear();
         self.add(tooltip);
     }
 
@@ -154,21 +161,29 @@ impl NativeTray {
             return;
         }
 
+        let tip_changed = tooltip != self.last_tooltip;
+        if !icon_changed && !tip_changed {
+            return;
+        }
+
         let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = self.hwnd;
         nid.uID = TRAY_UID;
-        nid.uFlags = if icon_changed {
-            NIF_ICON | NIF_TIP
-        } else {
-            NIF_TIP
-        };
+        nid.uFlags = (if icon_changed { NIF_ICON } else { 0 })
+            | (if tip_changed { NIF_TIP } else { 0 });
         nid.hIcon = self.hicon;
-        write_tip(&mut nid.szTip, tooltip);
+        if tip_changed {
+            write_tip(&mut nid.szTip, tooltip);
+        }
 
         unsafe {
             if Shell_NotifyIconW(NIM_MODIFY, &nid) == 0 {
                 self.added = false;
+                self.last_tooltip.clear();
+            } else if tip_changed {
+                self.last_tooltip.clear();
+                self.last_tooltip.push_str(tooltip);
             }
         }
     }
@@ -254,7 +269,10 @@ struct PopupFonts {
 struct PopupState {
     owner_hwnd: HWND,
     engine: Rc<RenderEngine>,
+    surface: Option<IDWriteBitmapRenderTarget>,
     fonts: PopupFonts,
+    cursor_arrow: HCURSOR,
+    cursor_hand: HCURSOR,
     stats: MemoryStats,
     dark_mode: bool,
     scale: f32,
@@ -381,7 +399,10 @@ fn spawn_custom_geist_popup(
         let state = Box::new(PopupState {
             owner_hwnd,
             engine,
+            surface: None,
             fonts,
+            cursor_arrow: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            cursor_hand: LoadCursorW(std::ptr::null_mut(), IDC_HAND),
             stats: stats.clone(),
             dark_mode,
             scale: s,
@@ -500,14 +521,11 @@ unsafe extern "system" fn popup_wnd_proc(
             0
         }
         WM_SETCURSOR => {
-            SetCursor(LoadCursorW(
-                std::ptr::null_mut(),
-                if st.hovered.is_some() {
-                    IDC_HAND
-                } else {
-                    IDC_ARROW
-                },
-            ));
+            SetCursor(if st.hovered.is_some() {
+                st.cursor_hand
+            } else {
+                st.cursor_arrow
+            });
             1
         }
         WM_LBUTTONDOWN => {
@@ -532,10 +550,12 @@ unsafe extern "system" fn popup_wnd_proc(
     }
 }
 
-unsafe fn paint_popup(hdc: windows_sys::Win32::Graphics::Gdi::HDC, st: &PopupState) {
-    let target = match st.engine.create_surface(hdc, st.width, st.height) {
-        Some(t) => t,
-        None => return,
+unsafe fn paint_popup(hdc: windows_sys::Win32::Graphics::Gdi::HDC, st: &mut PopupState) {
+    if st.surface.is_none() {
+        st.surface = st.engine.create_surface(hdc, st.width, st.height);
+    }
+    let Some(target) = st.surface.as_ref() else {
+        return;
     };
     let mem_dc = target.GetMemoryDC().0 as windows_sys::Win32::Graphics::Gdi::HDC;
 
@@ -545,7 +565,7 @@ unsafe fn paint_popup(hdc: windows_sys::Win32::Graphics::Gdi::HDC, st: &PopupSta
     let h = st.height as f32;
 
     {
-        let c = Canvas::new(&st.engine, &target);
+        let c = Canvas::new(&st.engine, target);
         c.fill_rect(RectF::new(0.0, 0.0, w, h), p.elevated);
         c.stroke_round_rect(RectF::new(0.0, 0.0, w, h), 8.0 * s, p.hairline, 1.0);
 

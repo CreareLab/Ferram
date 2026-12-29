@@ -9,12 +9,11 @@ use windows_sys::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 use crate::config::is_process_excluded;
 use crate::memory::cleaner::utf16_cstr_to_string;
-use crate::memory::winapi::ScopedPrivileges;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessMemoryInfo {
@@ -38,8 +37,16 @@ pub struct ProcessGroupSummary {
 }
 
 pub fn list_processes(exclusions: &[String]) -> Vec<ProcessMemoryInfo> {
-    let (_priv_guard, _) = ScopedPrivileges::acquire();
+    list_processes_filtered(exclusions, None, true)
+}
+
+pub fn list_processes_filtered(
+    exclusions: &[String],
+    name_filter: Option<&str>,
+    include_exe_path: bool,
+) -> Vec<ProcessMemoryInfo> {
     let excluded_set: HashSet<String> = exclusions.iter().map(|s| s.to_lowercase()).collect();
+    let filter_lower = name_filter.map(|q| q.to_lowercase());
     let mut list = Vec::with_capacity(256);
 
     unsafe {
@@ -56,12 +63,13 @@ pub fn list_processes(exclusions: &[String]) -> Vec<ProcessMemoryInfo> {
                 let pid = entry.th32ProcessID;
                 let name = utf16_cstr_to_string(&entry.szExeFile);
 
-                if pid > 0 {
-                    let mut handle =
-                        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid);
-                    if handle.is_null() {
-                        handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-                    }
+                let matches_filter = match filter_lower.as_deref() {
+                    Some(q) => name.to_lowercase().contains(q),
+                    None => true,
+                };
+
+                if pid > 0 && matches_filter {
+                    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
 
                     let mut working_set = 0u64;
                     let mut private_bytes = 0u64;
@@ -83,12 +91,19 @@ pub fn list_processes(exclusions: &[String]) -> Vec<ProcessMemoryInfo> {
                             peak_ws = pmc.PeakWorkingSetSize as u64;
                         }
 
-                        let mut path_buf = [0u16; 520];
-                        let mut path_len = path_buf.len() as u32;
-                        if QueryFullProcessImageNameW(handle, 0, path_buf.as_mut_ptr(), &mut path_len)
-                            != 0
-                        {
-                            exe_path = String::from_utf16_lossy(&path_buf[..path_len as usize]);
+                        if include_exe_path {
+                            let mut path_buf = [0u16; 520];
+                            let mut path_len = path_buf.len() as u32;
+                            if QueryFullProcessImageNameW(
+                                handle,
+                                0,
+                                path_buf.as_mut_ptr(),
+                                &mut path_len,
+                            ) != 0
+                            {
+                                exe_path =
+                                    String::from_utf16_lossy(&path_buf[..path_len as usize]);
+                            }
                         }
 
                         CloseHandle(handle);

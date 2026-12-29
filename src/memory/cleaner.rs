@@ -10,6 +10,7 @@ use windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use crate::config::{is_process_excluded, normalize_process_name};
 use crate::i18n;
@@ -40,9 +41,9 @@ impl Default for CleanOptions {
             working_sets: true,
             system_file_cache: true,
             modified_page_list: false,
-            standby_list: true,
-            standby_list_low_priority: false,
-            combine_memory_lists: true,
+            standby_list: false,
+            standby_list_low_priority: true,
+            combine_memory_lists: false,
             registry_cache: true,
             kernel_working_set_purge: false,
         }
@@ -105,6 +106,15 @@ pub fn run_clean(
     exclusions: &[String],
     trigger: &str,
 ) -> Result<CleanReport, String> {
+    run_clean_ext(options, exclusions, trigger, false)
+}
+
+pub fn run_clean_ext(
+    options: &CleanOptions,
+    exclusions: &[String],
+    trigger: &str,
+    protect_foreground: bool,
+) -> Result<CleanReport, String> {
     let start = std::time::Instant::now();
     let (_priv_guard, privs) = ScopedPrivileges::acquire();
     let before = MemoryStats::collect()?;
@@ -117,41 +127,6 @@ pub fn run_clean(
     let excluded_set: HashSet<String> = exclusions.iter().map(|s| s.to_lowercase()).collect();
 
     let s = i18n::current();
-
-    if options.working_sets {
-        let (trimmed, skipped_excl, failed_perm) = trim_all_processes(&excluded_set);
-        processes_trimmed = trimmed;
-        processes_excluded = skipped_excl;
-
-        let mut detail = format!("{} {}", s.step_trimmed, trimmed);
-        if skipped_excl > 0 {
-            detail.push_str(&format!(", {} {}", s.step_excluded, skipped_excl));
-        }
-        if failed_perm > 0 {
-            detail.push_str(&format!(", {} {}", failed_perm, s.step_skipped_protected));
-        }
-
-        steps.push(CleanStepResult {
-            name: s.tgt_working_sets.to_string(),
-            success: trimmed > 0,
-            detail,
-        });
-    }
-
-    if options.kernel_working_set_purge {
-        match run_memory_list_command(SystemMemoryListCommand::MemoryEmptyWorkingSets) {
-            Ok(()) => steps.push(CleanStepResult {
-                name: s.tgt_kernel_ws.to_string(),
-                success: true,
-                detail: s.step_kernel_ws_ok.to_string(),
-            }),
-            Err(msg) => steps.push(CleanStepResult {
-                name: s.tgt_kernel_ws.to_string(),
-                success: false,
-                detail: msg,
-            }),
-        }
-    }
 
     if options.system_file_cache {
         match flush_system_file_cache() {
@@ -211,6 +186,46 @@ pub fn run_clean(
         }
     }
 
+    if options.working_sets {
+        let fg_pid = if protect_foreground {
+            active_foreground_pid()
+        } else {
+            None
+        };
+        let (trimmed, skipped_excl, failed_perm) = trim_all_processes(&excluded_set, fg_pid);
+        processes_trimmed = trimmed;
+        processes_excluded = skipped_excl;
+
+        let mut detail = format!("{} {}", s.step_trimmed, trimmed);
+        if skipped_excl > 0 {
+            detail.push_str(&format!(", {} {}", s.step_excluded, skipped_excl));
+        }
+        if failed_perm > 0 {
+            detail.push_str(&format!(", {} {}", failed_perm, s.step_skipped_protected));
+        }
+
+        steps.push(CleanStepResult {
+            name: s.tgt_working_sets.to_string(),
+            success: trimmed > 0,
+            detail,
+        });
+    }
+
+    if options.kernel_working_set_purge {
+        match run_memory_list_command(SystemMemoryListCommand::MemoryEmptyWorkingSets) {
+            Ok(()) => steps.push(CleanStepResult {
+                name: s.tgt_kernel_ws.to_string(),
+                success: true,
+                detail: s.step_kernel_ws_ok.to_string(),
+            }),
+            Err(msg) => steps.push(CleanStepResult {
+                name: s.tgt_kernel_ws.to_string(),
+                success: false,
+                detail: msg,
+            }),
+        }
+    }
+
     if options.combine_memory_lists {
         match combine_memory_lists() {
             Ok(pages) => {
@@ -245,7 +260,6 @@ pub fn run_clean(
         }
     }
 
-    std::thread::sleep(std::time::Duration::from_millis(80));
     let after = MemoryStats::collect().unwrap_or_else(|_| before.clone());
 
     let physical_freed_bytes = before.physical_used as i64 - after.physical_used as i64;
@@ -363,11 +377,11 @@ pub fn trim_process_by_pid(pid: u32) -> Result<(), String> {
             return Err(format!("{} (PID {})", s.err_trim_open, pid));
         }
 
-        let ok1 = EmptyWorkingSet(handle) != 0;
-        let ok2 = SetProcessWorkingSetSizeEx(handle, usize::MAX, usize::MAX, 0) != 0;
+        let ok = EmptyWorkingSet(handle) != 0
+            || SetProcessWorkingSetSizeEx(handle, usize::MAX, usize::MAX, 0) != 0;
         CloseHandle(handle);
 
-        if ok1 || ok2 {
+        if ok {
             Ok(())
         } else {
             Err(format!("{} (PID {})", s.err_trim_ws, pid))
@@ -431,7 +445,26 @@ pub fn trim_processes_by_name(process_name: &str) -> (usize, usize) {
     (trimmed, failed)
 }
 
-fn trim_all_processes(excluded_lower: &HashSet<String>) -> (usize, usize, usize) {
+fn active_foreground_pid() -> Option<u32> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(fg, &mut pid);
+        if pid > 4 && pid != std::process::id() {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+}
+
+fn trim_all_processes(
+    excluded_lower: &HashSet<String>,
+    protected_fg_pid: Option<u32>,
+) -> (usize, usize, usize) {
     let current_pid = std::process::id();
     let mut trimmed = 0usize;
     let mut skipped_excluded = 0usize;
@@ -452,7 +485,9 @@ fn trim_all_processes(excluded_lower: &HashSet<String>) -> (usize, usize, usize)
                 let name = utf16_cstr_to_string(&entry.szExeFile);
 
                 if pid == 0 || pid == 4 || pid == current_pid {
-                } else if is_process_excluded(&name, excluded_lower) {
+                } else if Some(pid) == protected_fg_pid
+                    || is_process_excluded(&name, excluded_lower)
+                {
                     skipped_excluded += 1;
                 } else {
                     let handle = OpenProcess(

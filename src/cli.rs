@@ -9,9 +9,9 @@ use crate::config::{
 };
 use crate::i18n::{self, Language};
 use crate::memory::cleaner::{
-    run_clean, trim_process_by_pid, trim_processes_by_name, CleanOptions,
+    run_clean, run_clean_ext, trim_process_by_pid, trim_processes_by_name, CleanOptions,
 };
-use crate::memory::processes::{group_processes, list_processes};
+use crate::memory::processes::{group_processes, list_processes_filtered};
 use crate::memory::stats::MemoryStats;
 use crate::memory::winapi::{is_elevated, relaunch_as_admin};
 use crate::memory::{format_bytes, format_bytes_signed};
@@ -480,11 +480,8 @@ fn cmd_top(
     json: bool,
 ) -> i32 {
     let s = i18n::current();
-    let mut procs = list_processes(exclusions);
-    if let Some(q) = filter {
-        let ql = q.to_lowercase();
-        procs.retain(|p| p.name.to_lowercase().contains(&ql));
-    }
+    let need_exe_path = json && !group;
+    let mut procs = list_processes_filtered(exclusions, filter, need_exe_path);
 
     if group {
         let mut groups = group_processes(&procs);
@@ -636,7 +633,7 @@ fn cmd_watch(
                 } else {
                     format!("CLI {} ({} {})", s.auto_badge, interval_mins, s.unit_min)
                 };
-                if let Ok(report) = run_clean(&opts, exclusions, &reason) {
+                if let Ok(report) = run_clean_ext(&opts, exclusions, &reason, true) {
                     if trigger_threshold {
                         if report.after.physical_percent <= rearm_line {
                             threshold_rearmed = true;

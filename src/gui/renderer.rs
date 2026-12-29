@@ -19,9 +19,9 @@ use windows::Win32::Graphics::Gdi::HDC as WHDC;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, CreateRectRgn, DeleteObject, SelectClipRgn, CLEARTYPE_QUALITY,
+    BitBlt, CreateFontW, CreateRectRgn, DeleteObject, SelectClipRgn, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HDC, HFONT,
-    OUT_DEFAULT_PRECIS,
+    OUT_DEFAULT_PRECIS, SRCCOPY,
 };
 
 use crate::gui::theme::Color;
@@ -624,6 +624,28 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    pub fn hdc(&self) -> HDC {
+        self.hdc
+    }
+
+    pub fn blit_surface(
+        &self,
+        dst_x: i32,
+        dst_y: i32,
+        width: i32,
+        height: i32,
+        src: &IDWriteBitmapRenderTarget,
+    ) {
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        unsafe {
+            GdipFlush(self.g, 1);
+            let src_dc = src.GetMemoryDC().0 as HDC;
+            BitBlt(self.hdc, dst_x, dst_y, width, height, src_dc, 0, 0, SRCCOPY);
+        }
+    }
+
     pub fn push_clip(&self, r: RectF) {
         unsafe {
             GdipSetClipRect(self.g, r.x, r.y, r.w, r.h, 0);
@@ -927,7 +949,19 @@ impl<'a> Canvas<'a> {
         if text.is_empty() || r.w <= 1.0 || r.h <= 1.0 {
             return;
         }
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut stack_buf = [0u16; 128];
+        let heap_buf: Vec<u16>;
+        let wide: &[u16] = if text.len() <= stack_buf.len() {
+            let mut n = 0usize;
+            for u in text.encode_utf16() {
+                stack_buf[n] = u;
+                n += 1;
+            }
+            &stack_buf[..n]
+        } else {
+            heap_buf = text.encode_utf16().collect();
+            &heap_buf
+        };
         let d_align = match align {
             TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
             TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -936,7 +970,7 @@ impl<'a> Canvas<'a> {
         unsafe {
             GdipFlush(self.g, 1);
             let _ = fmt.SetTextAlignment(d_align);
-            if let Ok(layout) = self.engine.dwrite.CreateTextLayout(&wide, fmt, r.w, r.h) {
+            if let Ok(layout) = self.engine.dwrite.CreateTextLayout(wide, fmt, r.w, r.h) {
                 let ctx = DrawContext {
                     target: self.target.clone(),
                     params: self.engine.rendering_params.clone(),

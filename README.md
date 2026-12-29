@@ -92,8 +92,8 @@ Standard user privileges allow reading memory metrics and trimming user processe
 | Mode | What it cleans | Recommended use |
 | :--- | :--- | :--- |
 | **Gentle** | Process working sets (respecting exclusions) and low-priority standby list | Smooth daily multitasking with minimal CPU and zero app stutter |
-| **Balanced** | Process working sets (respecting exclusions), standby list, system file cache, duplicate page combining, and registry cache | General everyday memory recovery (Recommended) |
-| **Deep** | Everything in Balanced plus flushing the modified page list and global kernel working sets (ignores process exclusions) | Reclaiming maximum RAM before heavy workloads or games |
+| **Balanced** | Process working sets (respecting exclusions), low-priority standby list, system file cache, and registry cache | General everyday memory recovery without disk thrashing (Recommended) |
+| **Deep** | Everything in Balanced plus full standby list purge, duplicate physical page combining, flushing the modified page list, and global kernel working sets (ignores process exclusions) | Reclaiming maximum RAM before heavy workloads or games |
 
 ## Configuration
 

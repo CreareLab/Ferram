@@ -72,7 +72,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            schema_version: 4,
+            schema_version: 5,
             language: Language::Vi,
             clean_options: CleanOptions::default(),
             auto_clean_threshold_enabled: false,
@@ -102,6 +102,9 @@ pub fn default_exclusions() -> Vec<String> {
         "lsass.exe".to_string(),
         "dwm.exe".to_string(),
         "MsMpEng.exe".to_string(),
+        "audiodg.exe".to_string(),
+        "vmmem".to_string(),
+        "vmmemWSL".to_string(),
     ]
 }
 
@@ -342,6 +345,27 @@ impl AppConfig {
                             cfg.schema_version = 4;
                             migrated = true;
                         }
+                        if cfg.schema_version < 5 {
+                            let o = &cfg.clean_options;
+                            let was_v4_balanced = o.working_sets
+                                && o.system_file_cache
+                                && !o.modified_page_list
+                                && o.standby_list
+                                && !o.standby_list_low_priority
+                                && o.combine_memory_lists
+                                && o.registry_cache
+                                && !o.kernel_working_set_purge;
+                            if was_v4_balanced {
+                                cfg.clean_options.standby_list = false;
+                                cfg.clean_options.standby_list_low_priority = true;
+                                cfg.clean_options.combine_memory_lists = false;
+                            }
+                            for proc_name in ["audiodg.exe", "vmmem", "vmmemWSL"] {
+                                let _ = cfg.add_exclusion(proc_name);
+                            }
+                            cfg.schema_version = 5;
+                            migrated = true;
+                        }
                         cfg.auto_clean_threshold_percent = cfg
                             .auto_clean_threshold_percent
                             .clamp(THRESHOLD_MIN, THRESHOLD_MAX);
@@ -475,8 +499,8 @@ mod tests {
         let mut cfg = AppConfig::default();
         assert!(cfg.add_exclusion("chrome"));
         assert!(cfg.exclusions.iter().any(|e| e == "chrome.exe"));
-        assert!(cfg.add_exclusion("vmmemWSL"));
-        assert!(cfg.exclusions.iter().any(|e| e == "vmmemWSL"));
+        assert!(cfg.add_exclusion("Secure System"));
+        assert!(cfg.exclusions.iter().any(|e| e == "Secure System"));
 
         let set: HashSet<String> = ["chrome", "system"].into_iter().map(String::from).collect();
         assert!(is_process_excluded("chrome.exe", &set));
@@ -490,7 +514,17 @@ mod tests {
         let cfg: AppConfig = serde_json::from_str(raw).expect("should parse partial config");
         assert_eq!(cfg.language, Language::Vi);
         assert!(!cfg.clean_options.working_sets);
-        assert!(cfg.clean_options.standby_list);
+        assert!(cfg.clean_options.standby_list_low_priority);
+        assert!(!cfg.clean_options.standby_list);
+        assert!(!cfg.clean_options.combine_memory_lists);
         assert!(!cfg.clean_options.kernel_working_set_purge);
+    }
+
+    #[test]
+    fn test_default_exclusions_include_audio_and_vm() {
+        let excl = default_exclusions();
+        assert!(excl.iter().any(|e| e.eq_ignore_ascii_case("audiodg.exe")));
+        assert!(excl.iter().any(|e| e.eq_ignore_ascii_case("vmmem")));
+        assert!(excl.iter().any(|e| e.eq_ignore_ascii_case("vmmemWSL")));
     }
 }
